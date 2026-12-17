@@ -789,7 +789,7 @@ systemctl restart wildwacht || true
 echo ">>> Healthcheck im Container (Port ${PORT}) ..."
 PORT_OK=""
 for _ in $(seq 1 40); do
-  if curl -fsS -o /dev/null --max-time 2 "http://127.0.0.1:${PORT}/health"; then
+  if curl -fs -o /dev/null --max-time 2 "http://127.0.0.1:${PORT}/health"; then
     PORT_OK=1
     break
   fi

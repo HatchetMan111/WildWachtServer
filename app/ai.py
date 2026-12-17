@@ -303,7 +303,7 @@ class AIService:
         with self._lock:
             backend_name = self._backend.name if self._backend else self.backend_name
             model = ""
-            if isinstance(self._backend, SpeciesNetBackend):
+            if isinstance(self._backend, (SpeciesNetBackend, OnnxSpeciesNetBackend)):
                 model = self._backend.loaded_model or self._backend.model_name
             return {
                 "enabled": self.enabled,

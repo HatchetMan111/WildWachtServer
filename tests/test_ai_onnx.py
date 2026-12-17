@@ -56,6 +56,16 @@ def _label_index(labels, common_name):
     raise AssertionError(f"Label {common_name} nicht gefunden")
 
 
+def test_ai_service_defaults_to_onnx_backend_and_reports_model():
+    from app.ai import AIService
+
+    service = AIService(enabled=True, backend="onnx")
+    status = service.status()
+    assert status["backend"] == "speciesnet-onnx"
+    service._backend.loaded_model = "SpeciesNet v4.0.3b ONNX (test.onnx)"
+    assert service.status()["model"].startswith("SpeciesNet v4.0.3b ONNX")
+
+
 def test_bundled_taxonomy_and_geofence_data_load():
     labels = ai_onnx.load_labels()
     taxonomy_map = ai_onnx.load_taxonomy_map()
