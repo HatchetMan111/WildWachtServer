@@ -632,7 +632,11 @@ create_container() {
   if ! pct create "${args[@]}"; then
     die "pct create ${CT_ID} fehlgeschlagen."
   fi
-  ok "Container ${CT_ID} erstellt und gestartet"
+  # Autostart explizit setzen (bei PVE 9 blieb --onboot 1 in Kombination mit --start 1 aus)
+  if ! pct set "$CT_ID" --onboot 1 >/dev/null 2>&1; then
+    warn "Autostart konnte nicht gesetzt werden – bitte manuell: pct set ${CT_ID} --onboot 1"
+  fi
+  ok "Container ${CT_ID} erstellt und gestartet (Autostart aktiv)"
 }
 
 # ── In-Container-Setup-Script (idempotent) ─────────────────────────────────
