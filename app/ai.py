@@ -1,0 +1,491 @@
+"""KI-Klassifikation: SpeciesNet (Deutschland-Geofencing) und Mock für Tests."""
+from __future__ import annotations
+
+import logging
+import threading
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any
+
+from .db import Database, now_iso
+from .species import (
+    category_from_detection_label,
+    german_name,
+    parse_taxonomy_class,
+    species_label_for_event,
+)
+from .storage import media_file, unlink_event_files
+
+log = logging.getLogger("wildwacht.ai")
+
+
+class AIError(RuntimeError):
+    """Fehler bei der KI-Verarbeitung."""
+
+
+def _result(
+    *,
+    category: str,
+    species_en: str,
+    species_de: str,
+    scientific_name: str = "",
+    confidence: float = 0.0,
+    alternatives: list[dict] | None = None,
+    raw: Any = None,
+) -> dict:
+    return {
+        "category": category,
+        "species_en": species_en,
+        "species_de": species_de,
+        "scientific_name": scientific_name,
+        "confidence": round(float(confidence), 4),
+        "alternatives": alternatives or [],
+        "raw": raw,
+    }
+
+
+def parse_speciesnet_predictions(data: dict) -> dict:
+    """Parst die Ausgabe des SpeciesNet-Ensembles (run_model-Format)."""
+    if isinstance(data, dict):
+        predictions = data.get("predictions")
+    else:
+        predictions = None
+    if not predictions and isinstance(data, list):
+        predictions = data
+    if not predictions:
+        raise AIError("SpeciesNet lieferte keine Vorhersage")
+    prediction = predictions[0] if isinstance(predictions[0], dict) else {}
+    failures = prediction.get("failures") or []
+    detections = prediction.get("detections") or []
+    if not detections:
+        if failures:
+            raise AIError(f"SpeciesNet-Teilfehler: {', '.join(map(str, failures))}")
+        return _result(category="blank", species_en="", species_de="Leer", raw=prediction)
+
+    def detection_score(det: dict) -> float:
+        proc = det.get("processed_classification") or {}
+        if isinstance(proc.get("score"), (int, float)):
+            return float(proc["score"])
+        raw_cls = det.get("raw_classifications") or {}
+        scores = raw_cls.get("scores") or []
+        if scores:
+            return float(scores[0])
+        return float(det.get("conf") or 0.0)
+
+    det = max(detections, key=detection_score)
+    label = str(det.get("label") or "").lower()
+    category = category_from_detection_label(label)
+    proc = det.get("processed_classification") or {}
+    raw_cls = det.get("raw_classifications") or {}
+
+    class_str = str(proc.get("class") or "")
+    score = proc.get("score")
+    if score is None:
+        classes = raw_cls.get("classes") or []
+        scores = raw_cls.get("scores") or []
+        if classes:
+            class_str = str(classes[0])
+            score = scores[0] if scores else det.get("conf") or 0.0
+        else:
+            score = det.get("conf") or 0.0
+    parsed = parse_taxonomy_class(class_str)
+    common = parsed["common_name"]
+    scientific = parsed["scientific_name"]
+    if category == "unknown" and label:
+        category = category_from_detection_label(label)
+
+    if category == "person":
+        return _result(
+            category="person",
+            species_en="human",
+            species_de="Mensch",
+            scientific_name="Homo sapiens",
+            confidence=score,
+            alternatives=[],
+            raw=prediction,
+        )
+    if category == "vehicle":
+        return _result(
+            category="vehicle",
+            species_en="vehicle",
+            species_de="Fahrzeug",
+            confidence=score,
+            alternatives=[],
+            raw=prediction,
+        )
+    if category in {"unknown", "blank"}:
+        category = "blank" if not detections else "unknown"
+    if category == "animal" and common.lower() == "blank":
+        category = "blank"
+
+    alternatives: list[dict] = []
+    classes = raw_cls.get("classes") or []
+    scores = raw_cls.get("scores") or []
+    for cls_value, cls_score in list(zip(classes, scores))[:5]:
+        alt = parse_taxonomy_class(str(cls_value))
+        common_alt = alt["common_name"]
+        if not common_alt or common_alt.lower() in {"animal", "blank", "human", "vehicle"}:
+            continue
+        alternatives.append(
+            {
+                "species_en": common_alt,
+                "species_de": german_name(common_alt, "animal"),
+                "scientific_name": alt["scientific_name"],
+                "confidence": round(float(cls_score), 4),
+            }
+        )
+
+    species_en, species_de = species_label_for_event(
+        common, scientific, category, class_str
+    )
+    return _result(
+        category=category,
+        species_en=species_en,
+        species_de=species_de,
+        scientific_name=scientific,
+        confidence=score,
+        alternatives=alternatives,
+        raw=prediction,
+    )
+
+
+class MockBackend:
+    """Deterministischer Klassifikator für Tests und Demo ohne Modell."""
+
+    name = "mock"
+
+    def __init__(
+        self,
+        common_name: str = "Red fox",
+        confidence: float = 0.92,
+        category: str = "animal",
+    ):
+        self.common_name = common_name
+        self.confidence = float(confidence)
+        self.category = category
+
+    def load(self) -> None:
+        return None
+
+    def predict(self, image_path: str, country: str | None = None) -> dict:
+        category = self.category
+        if self.common_name.lower() in {"human", "person", "mensch"}:
+            category = "person"
+        elif self.common_name.lower() in {"vehicle", "fahrzeug"}:
+            category = "vehicle"
+        species_en, species_de = species_label_for_event(
+            self.common_name, "", category, ""
+        )
+        alternatives = []
+        if category == "animal" and self.common_name.lower() == "red fox":
+            alternatives = [
+                {
+                    "species_en": "Red fox",
+                    "species_de": "Rotfuchs",
+                    "scientific_name": "Vulpes vulpes",
+                    "confidence": self.confidence,
+                },
+                {
+                    "species_en": "Red fox",
+                    "species_de": "Rotfuchs",
+                    "scientific_name": "Vulpes vulpes",
+                    "confidence": 0.71,
+                },
+            ]
+        return _result(
+            category=category,
+            species_en=species_en,
+            species_de=species_de,
+            scientific_name="",
+            confidence=self.confidence,
+            alternatives=alternatives,
+            raw={"mock": True, "common_name": self.common_name, "country": country},
+        )
+
+
+class SpeciesNetBackend:
+    """Lädt das SpeciesNet-Paket (MegaDetector + Klassifikator + Geofencing)."""
+
+    name = "speciesnet"
+
+    def __init__(self, model_name: str = ""):
+        self.model_name = model_name
+        self._model = None
+        self.loaded_model = ""
+
+    def load(self) -> None:
+        import os
+
+        try:
+            import torch
+
+            try:
+                torch.set_num_threads(
+                    max(1, int(os.environ.get("WILDWACHT_TORCH_THREADS", "2")))
+                )
+            except Exception:  # pragma: no cover - nur Optimierung
+                pass
+        except Exception:  # pragma: no cover - SpeciesNet prüft torch selbst
+            pass
+        from speciesnet import DEFAULT_MODEL, SpeciesNet
+
+        model_name = self.model_name or DEFAULT_MODEL
+        log.info("Lade SpeciesNet-Modell %s (kann beim ersten Mal herunterladen) …", model_name)
+        self._model = SpeciesNet(
+            model_name,
+            components="all",
+            geofence=True,
+            multiprocessing=False,
+        )
+        self.loaded_model = model_name
+        log.info("SpeciesNet-Modell geladen.")
+
+    def predict(self, image_path: str, country: str | None = None) -> dict:
+        if self._model is None:
+            raise AIError("SpeciesNet-Modell ist nicht geladen")
+        kwargs: dict[str, Any] = {
+            "filepaths": [str(image_path)],
+            "run_mode": "single_thread",
+            "progress_bars": False,
+        }
+        if country and len(country) == 3 and country.isalpha():
+            kwargs["country"] = country.upper()
+        try:
+            data = self._model.predict(**kwargs)
+        except Exception as exc:  # Modellfehler klar weiterreichen
+            raise AIError(f"SpeciesNet-Fehler: {exc}") from exc
+        if not data:
+            raise AIError("SpeciesNet lieferte kein Ergebnis")
+        return parse_speciesnet_predictions(data)
+
+
+class AIService:
+    """Verwaltet Laden und Status des Klassifikators."""
+
+    def __init__(
+        self,
+        *,
+        enabled: bool = True,
+        backend: str = "speciesnet",
+        model_name: str = "",
+        country: str = "DEU",
+        mock_species: str = "Red fox",
+        mock_confidence: float = 0.92,
+        autoload: bool = False,
+    ):
+        self.enabled = bool(enabled)
+        self.backend_name = backend if self.enabled else "none"
+        self.country = country or "DEU"
+        self._lock = threading.RLock()
+        self._loaded_at: str | None = None
+        self._message = "KI deaktiviert" if not self.enabled else "Noch nicht geladen"
+        self._state = "disabled" if not self.enabled else "idle"
+        self._backend: MockBackend | SpeciesNetBackend | None = None
+        if self.enabled:
+            if backend == "mock":
+                self._backend = MockBackend(mock_species, mock_confidence)
+            else:
+                self._backend = SpeciesNetBackend(model_name)
+                self.backend_name = "speciesnet"
+        if autoload and self.enabled:
+            self.start_loading()
+
+    def status(self) -> dict:
+        with self._lock:
+            backend_name = self._backend.name if self._backend else self.backend_name
+            model = ""
+            if isinstance(self._backend, SpeciesNetBackend):
+                model = self._backend.loaded_model or self._backend.model_name
+            return {
+                "enabled": self.enabled,
+                "state": self._state,
+                "message": self._message,
+                "backend": backend_name,
+                "model": model,
+                "country": self.country,
+                "loaded_at": self._loaded_at,
+            }
+
+    def start_loading(self) -> None:
+        if not self.enabled or self._backend is None:
+            return
+        with self._lock:
+            if self._state in {"loading", "ready"}:
+                return
+            self._state = "loading"
+            self._message = "Modell wird geladen (erster Start lädt Modellgewichte herunter) …"
+        thread = threading.Thread(
+            target=self._load_background, name="wildwacht-ai-load", daemon=True
+        )
+        thread.start()
+
+    def _load_background(self) -> None:
+        try:
+            assert self._backend is not None
+            self._backend.load()
+        except Exception as exc:  # noqa: BLE001 - Status für UI sichtbar machen
+            log.exception("KI-Modell konnte nicht geladen werden")
+            with self._lock:
+                self._state = "error"
+                self._message = f"{type(exc).__name__}: {exc}"[:600]
+            return
+        with self._lock:
+            self._state = "ready"
+            self._message = "Modell geladen"
+            self._loaded_at = now_iso()
+
+    def reload(self) -> dict:
+        """Setzt ein fehlgeschlagenes Modell zurück und lädt es erneut."""
+        if self.enabled and self._backend is not None and self.status()["state"] == "error":
+            if isinstance(self._backend, SpeciesNetBackend):
+                self._backend._model = None
+                self._backend.loaded_model = ""
+            with self._lock:
+                self._state = "idle"
+                self._message = "Neu laden …"
+                self._loaded_at = None
+            self.start_loading()
+        return self.status()
+
+    def wait_until_ready(self, timeout: float = 5.0) -> bool:
+        """Wartet (für Tests) kurz darauf, dass ein Mock-Backend geladen ist."""
+        import time
+
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if self.status()["state"] == "ready":
+                return True
+            if self.status()["state"] in {"error", "disabled"}:
+                return False
+            time.sleep(0.02)
+        return self.status()["state"] == "ready"
+
+    def analyze(self, image_path: str, country: str | None = None) -> dict:
+        if not self.enabled or self._backend is None:
+            raise AIError("KI ist deaktiviert")
+        state_info = self.status()
+        if state_info["state"] == "error":
+            raise AIError(state_info["message"] or "KI-Modell nicht verfügbar")
+        if state_info["state"] in {"idle", "loading"}:
+            raise AIError("KI-Modell lädt noch")
+        return self._backend.predict(
+            image_path, country=country or self.country
+        )
+
+
+class AIWorker(threading.Thread):
+    """Holt ausstehende Ereignisse aus der DB und klassifiziert sie."""
+
+    def __init__(
+        self,
+        db: Database,
+        ai: AIService,
+        media_dir: Path,
+        *,
+        poll_interval: float = 1.0,
+        stop_event: threading.Event | None = None,
+    ):
+        super().__init__(name="wildwacht-ai-worker", daemon=True)
+        self.db = db
+        self.ai = ai
+        self.media_dir = Path(media_dir)
+        self.poll_interval = poll_interval
+        self._stop = stop_event or threading.Event()
+
+    def stop(self) -> None:
+        self._stop.set()
+
+    def run(self) -> None:
+        while not self._stop.is_set():
+            try:
+                processed = self.process_once()
+            except Exception:  # noqa: BLE001 - Worker darf nicht sterben
+                log.exception("Fehler im KI-Worker")
+                processed = False
+            if not processed:
+                self._stop.wait(self.poll_interval)
+
+    def process_once(self) -> bool:
+        if not self.ai.enabled or self.ai.status()["state"] != "ready":
+            return False
+        pending = self.db.pending_events(limit=1)
+        if not pending:
+            return False
+        event = pending[0]
+        settings = self.db.get_settings()
+        snapshot_rel = event.get("snapshot") or ""
+        snapshot_path = media_file(self.media_dir, snapshot_rel)
+        try:
+            if snapshot_path is None or not snapshot_path.exists():
+                raise AIError("Snapshot fehlt")
+            result = self.ai.analyze(str(snapshot_path), country=settings["country"])
+            self.db.update_event_ai(
+                event["id"],
+                category=result["category"],
+                species_en=result["species_en"],
+                species_de=result["species_de"],
+                scientific_name=result.get("scientific_name", ""),
+                confidence=result.get("confidence", 0.0),
+                alternatives=result.get("alternatives", []),
+                ai_status="analyzed",
+                ai_error="",
+            )
+        except Exception as exc:  # noqa: BLE001 - Ereignis als Fehler markieren
+            log.warning("KI-Analyse für Ereignis %s fehlgeschlagen: %s", event["id"], exc)
+            self.db.update_event_ai(
+                event["id"],
+                category="unknown",
+                species_en="",
+                species_de="Unbekannt",
+                scientific_name="",
+                confidence=0.0,
+                alternatives=[],
+                ai_status="error",
+                ai_error=str(exc)[:500],
+            )
+        return True
+
+
+class RetentionWorker(threading.Thread):
+    """Löscht Ereignisse älter als retention_days inklusive Mediendateien."""
+
+    def __init__(
+        self,
+        db: Database,
+        media_dir: Path,
+        *,
+        interval: int = 3600,
+        stop_event: threading.Event | None = None,
+    ):
+        super().__init__(name="wildwacht-retention", daemon=True)
+        self.db = db
+        self.media_dir = Path(media_dir)
+        self.interval = max(60, int(interval))
+        self._stop = stop_event or threading.Event()
+
+    def stop(self) -> None:
+        self._stop.set()
+
+    def run(self) -> None:
+        while not self._stop.is_set():
+            try:
+                self.cleanup_once()
+            except Exception:  # noqa: BLE001
+                log.exception("Fehler beim Aufräumen alter Ereignisse")
+            self._stop.wait(self.interval)
+
+    def cleanup_once(self) -> int:
+        settings = self.db.get_settings()
+        return cleanup_old_events(
+            self.db, self.media_dir, int(settings["retention_days"])
+        )
+
+
+def cleanup_old_events(db: Database, media_dir: Path, retention_days: int) -> int:
+    retention_days = max(1, int(retention_days))
+    cutoff = datetime.now(timezone.utc) - timedelta(days=retention_days)
+    cutoff_iso = cutoff.strftime("%Y-%m-%dT%H:%M:%SZ")
+    old_events = db.cleanup_events(cutoff_iso)
+    for event in old_events:
+        unlink_event_files(media_dir, event)
+    return len(old_events)

@@ -1,0 +1,486 @@
+import { useEffect, useMemo, useState } from "react";
+import { api, qs } from "../api.js";
+import {
+  AI_STATUS_LABELS,
+  CATEGORY_LABELS,
+  formatDateTime,
+  formatPercent,
+} from "../format.js";
+import { Badge, ConfidenceBar, EmptyState, ErrorBox, Modal, Spinner } from "./ui.jsx";
+
+const PAGE_SIZE = 48;
+
+function periodSince(period) {
+  if (period === "all") return "";
+  const days = period === "today" ? 0 : Number(period);
+  const date = new Date();
+  date.setHours(0, 0, 0, 0);
+  date.setDate(date.getDate() - days);
+  return date.toISOString().replace(/\.\d{3}Z$/, "Z");
+}
+
+function buildParams(filters, offset, limit) {
+  return {
+    camera_id: filters.camera_id || undefined,
+    category: filters.category || undefined,
+    species: filters.species || undefined,
+    reviewed: filters.unreviewed ? "false" : undefined,
+    q: filters.q.trim() || undefined,
+    since: periodSince(filters.period) || undefined,
+    limit,
+    offset,
+  };
+}
+
+function EventDetail({ event, onClose, onChanged, onDeleted }) {
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+
+  async function patch(body) {
+    setBusy(true);
+    setError("");
+    try {
+      const updated = await api(`/api/events/${event.id}`, { method: "PATCH", body });
+      onChanged(updated);
+    } catch (err) {
+      setError(err.message || "Aktion fehlgeschlagen");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function remove() {
+    if (!window.confirm(`Ereignis #${event.id} wirklich löschen?`)) return;
+    setBusy(true);
+    setError("");
+    try {
+      await api(`/api/events/${event.id}`, { method: "DELETE" });
+      onDeleted(event.id);
+    } catch (err) {
+      setError(err.message || "Löschen fehlgeschlagen");
+      setBusy(false);
+    }
+  }
+
+  const otherAlternatives = (event.alternatives || []).filter(
+    (alt) =>
+      alt &&
+      (alt.species_en || "").toLowerCase() !== (event.species_en || "").toLowerCase() &&
+      (alt.scientific_name || "") !== (event.scientific_name || "")
+  );
+
+  return (
+    <Modal
+      title={event.species_de || event.category_label || "Ereignis"}
+      subtitle={`${event.camera_name} · ${formatDateTime(event.started_at)}`}
+      onClose={onClose}
+      wide
+    >
+      {error ? <div className="banner banner-danger">{error}</div> : null}
+      <div className="detail-grid">
+        <div className="detail-media">
+          {event.clip_url ? (
+            <video
+              key={event.clip_url}
+              controls
+              autoPlay
+              muted
+              loop
+              playsInline
+              poster={event.snapshot_url || undefined}
+            >
+              <source src={event.clip_url} type="video/mp4" />
+            </video>
+          ) : event.snapshot_url ? (
+            <img src={event.snapshot_url} alt={event.species_de || "Ereignis"} />
+          ) : (
+            <div className="thumb-placeholder big">🦌</div>
+          )}
+          <div className="detail-links">
+            {event.snapshot_url ? (
+              <a href={event.snapshot_url} target="_blank" rel="noreferrer" className="btn ghost small">
+                Snapshot öffnen
+              </a>
+            ) : null}
+            {event.clip_url ? (
+              <a href={event.clip_url} target="_blank" rel="noreferrer" className="btn ghost small">
+                Clip herunterladen
+              </a>
+            ) : null}
+          </div>
+        </div>
+
+        <div className="detail-info">
+          <div className="detail-head">
+            <div>
+              <h3>{event.species_de || "Unbestimmt"}</h3>
+              <div className="muted italic">
+                {event.scientific_name || event.species_en || "–"}
+              </div>
+            </div>
+            <div className="badge-row">
+              <Badge tone={event.category === "animal" ? "ok" : event.category === "person" ? "warn" : "neutral"}>
+                {CATEGORY_LABELS[event.category] || event.category}
+              </Badge>
+              {event.false_positive ? <Badge tone="danger">Fehlalarm</Badge> : null}
+              {event.reviewed && !event.false_positive ? <Badge tone="ok">Geprüft</Badge> : null}
+              {!event.reviewed && !event.false_positive ? <Badge tone="warn">Ungeprüft</Badge> : null}
+            </div>
+          </div>
+
+          {event.ai_status === "analyzed" ? (
+            <ConfidenceBar value={event.confidence} />
+          ) : (
+            <div className="banner banner-info small-banner">
+              {AI_STATUS_LABELS[event.ai_status] || event.ai_status}
+              {event.ai_error ? `: ${event.ai_error}` : ""}
+            </div>
+          )}
+
+          <dl className="detail-kv">
+            <dt>Kamera</dt>
+            <dd>{event.camera_name}</dd>
+            <dt>Zeitpunkt</dt>
+            <dd>{formatDateTime(event.started_at)}</dd>
+            <dt>Bewegung</dt>
+            <dd>{formatPercent(event.motion_score)} der Bildfläche</dd>
+            <dt>KI-Status</dt>
+            <dd>{AI_STATUS_LABELS[event.ai_status] || event.ai_status}</dd>
+            <dt>Clip</dt>
+            <dd>{event.clip_url ? "vorhanden" : "keiner"}</dd>
+          </dl>
+
+          {otherAlternatives.length > 0 ? (
+            <div className="alternatives">
+              <div className="muted small">Weitere Kandidaten</div>
+              {otherAlternatives.slice(0, 3).map((alt, index) => (
+                <div className="alternative-row" key={`${alt.species_en}-${index}`}>
+                  <span>{alt.species_de || alt.species_en}</span>
+                  <span className="muted small">{formatPercent(alt.confidence)}</span>
+                </div>
+              ))}
+            </div>
+          ) : null}
+
+          <div className="action-row">
+            {event.false_positive ? (
+              <button
+                className="btn ghost"
+                disabled={busy}
+                onClick={() => patch({ false_positive: false })}
+              >
+                Fehlalarm aufheben
+              </button>
+            ) : (
+              <>
+                {!event.reviewed ? (
+                  <button
+                    className="btn primary"
+                    disabled={busy}
+                    onClick={() => patch({ reviewed: true, false_positive: false })}
+                  >
+                    ✓ Bestätigen
+                  </button>
+                ) : null}
+                <button
+                  className="btn ghost"
+                  disabled={busy}
+                  onClick={() => patch({ false_positive: true })}
+                >
+                  ✕ Fehlalarm
+                </button>
+              </>
+            )}
+            <button className="btn danger" disabled={busy} onClick={remove}>
+              🗑 Löschen
+            </button>
+          </div>
+        </div>
+      </div>
+    </Modal>
+  );
+}
+
+export default function Events({ onNavigate }) {
+  const [cameras, setCameras] = useState([]);
+  const [species, setSpecies] = useState([]);
+  const [filters, setFilters] = useState({
+    camera_id: "",
+    category: "",
+    species: "",
+    period: "7",
+    unreviewed: false,
+    q: "",
+  });
+  const [items, setItems] = useState([]);
+  const [total, setTotal] = useState(0);
+  const [loading, setLoading] = useState(true);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const [error, setError] = useState("");
+  const [selected, setSelected] = useState(null);
+  const [refreshKey, setRefreshKey] = useState(0);
+
+  useEffect(() => {
+    let cancelled = false;
+    Promise.all([api("/api/cameras"), api("/api/species")])
+      .then(([cameraData, speciesData]) => {
+        if (cancelled) return;
+        setCameras(cameraData.items || []);
+        setSpecies((speciesData.items || []).filter((item) => item.species_de));
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    const timer = setTimeout(async () => {
+      setLoading(true);
+      try {
+        const data = await api(`/api/events${qs(buildParams(filters, 0, PAGE_SIZE))}`);
+        if (cancelled) return;
+        setItems(data.items || []);
+        setTotal(data.total || 0);
+        setError("");
+      } catch (err) {
+        if (!cancelled) setError(err.message || "Ereignisse konnten nicht geladen werden");
+      } finally {
+        if (!cancelled) setLoading(false);
+      }
+    }, 180);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [filters, refreshKey]);
+
+  const csvHref = useMemo(() => {
+    const params = buildParams(filters, 0, 500);
+    delete params.limit;
+    delete params.offset;
+    return `/api/events/export.csv${qs(params)}`;
+  }, [filters]);
+
+  async function loadMore() {
+    setLoadingMore(true);
+    try {
+      const data = await api(`/api/events${qs(buildParams(filters, items.length, PAGE_SIZE))}`);
+      setItems((prev) => [...prev, ...(data.items || [])]);
+      setTotal(data.total || 0);
+    } catch (err) {
+      setError(err.message || "Nachladen fehlgeschlagen");
+    } finally {
+      setLoadingMore(false);
+    }
+  }
+
+  function updateFilter(key, value) {
+    setFilters((prev) => ({ ...prev, [key]: value }));
+  }
+
+  function refresh() {
+    setRefreshKey((key) => key + 1);
+  }
+
+  return (
+    <div className="stack">
+      <ErrorBox message={error} onRetry={refresh} />
+
+      <div className="panel filters-panel">
+        <div className="filters-bar">
+          <label className="field compact">
+            <span>Kamera</span>
+            <select
+              value={filters.camera_id}
+              onChange={(e) => updateFilter("camera_id", e.target.value)}
+            >
+              <option value="">Alle Kameras</option>
+              {cameras.map((camera) => (
+                <option key={camera.id} value={camera.id}>
+                  {camera.name}
+                </option>
+              ))}
+            </select>
+          </label>
+          <label className="field compact">
+            <span>Kategorie</span>
+            <select
+              value={filters.category}
+              onChange={(e) => updateFilter("category", e.target.value)}
+            >
+              <option value="">Alle</option>
+              {Object.entries(CATEGORY_LABELS).map(([value, label]) => (
+                <option key={value} value={value}>
+                  {label}
+                </option>
+              ))}
+            </select>
+          </label>
+          <label className="field compact">
+            <span>Art</span>
+            <select
+              value={filters.species}
+              onChange={(e) => updateFilter("species", e.target.value)}
+            >
+              <option value="">Alle Arten</option>
+              {species.map((item) => (
+                <option key={`${item.species_de}-${item.category}`} value={item.species_de}>
+                  {item.species_de} ({item.count})
+                </option>
+              ))}
+            </select>
+          </label>
+          <label className="field compact">
+            <span>Zeitraum</span>
+            <select
+              value={filters.period}
+              onChange={(e) => updateFilter("period", e.target.value)}
+            >
+              <option value="today">Heute</option>
+              <option value="7">7 Tage</option>
+              <option value="30">30 Tage</option>
+              <option value="all">Alles</option>
+            </select>
+          </label>
+          <label className="field compact grow">
+            <span>Suche</span>
+            <input
+              type="search"
+              placeholder="Art, Kamera …"
+              value={filters.q}
+              onChange={(e) => updateFilter("q", e.target.value)}
+            />
+          </label>
+          <label className="check-line">
+            <input
+              type="checkbox"
+              checked={filters.unreviewed}
+              onChange={(e) => updateFilter("unreviewed", e.target.checked)}
+            />
+            nur ungeprüft
+          </label>
+        </div>
+        <div className="filters-foot">
+          <span className="muted small">
+            {total} Ereignis{total === 1 ? "" : "se"} gefunden
+          </span>
+          <div className="button-row">
+            <a className="btn ghost small" href={csvHref}>
+              ⬇ CSV-Export
+            </a>
+            <button className="btn ghost small" onClick={refresh}>
+              ⟳ Aktualisieren
+            </button>
+          </div>
+        </div>
+      </div>
+
+      {loading && items.length === 0 ? (
+        <Spinner label="Lade Ereignisse …" />
+      ) : items.length === 0 ? (
+        <EmptyState
+          icon="🔎"
+          title="Keine Ereignisse gefunden"
+          text={
+            cameras.length === 0
+              ? "Noch keine Kamera eingerichtet – pflege zuerst einen RTSP-Stream ein."
+              : "Für die gewählten Filter gibt es keine Treffer."
+          }
+          action={
+            cameras.length === 0 ? (
+              <button className="btn primary" onClick={() => onNavigate("cameras")}>
+                Kamera hinzufügen
+              </button>
+            ) : null
+          }
+        />
+      ) : (
+        <>
+          <div className="event-grid">
+            {items.map((event) => (
+              <article
+                key={event.id}
+                className={`event-card ${event.false_positive ? "is-false" : ""}`}
+                onClick={() => setSelected(event)}
+              >
+                <div className="event-thumb">
+                  {event.snapshot ? (
+                    <img
+                      src={event.snapshot_url}
+                      alt={event.species_de || "Ereignis"}
+                      loading="lazy"
+                      onError={(e) => {
+                        e.currentTarget.style.display = "none";
+                      }}
+                    />
+                  ) : (
+                    <span className="thumb-placeholder">🦌</span>
+                  )}
+                  <div className="event-badges">
+                    {event.false_positive ? <Badge tone="danger">Fehlalarm</Badge> : null}
+                    {!event.reviewed && !event.false_positive ? <Badge tone="warn">Neu</Badge> : null}
+                  </div>
+                  {event.clip_url ? <span className="clip-chip">▶ Clip</span> : null}
+                </div>
+                <div className="event-body">
+                  <div className="event-title-row">
+                    <div>
+                      <div className="event-species">
+                        {event.species_de ||
+                          (event.ai_status === "pending" ? "Wird bestimmt …" : "Unbestimmt")}
+                      </div>
+                      <div className="muted small italic">
+                        {event.scientific_name || event.species_en || ""}
+                      </div>
+                    </div>
+                    <span
+                      className={`cat-dot cat-${event.category}`}
+                      title={event.category_label}
+                    />
+                  </div>
+                  <div className="muted small">
+                    {event.camera_name} · {formatDateTime(event.started_at)}
+                  </div>
+                  {event.ai_status === "analyzed" ? (
+                    <ConfidenceBar value={event.confidence} />
+                  ) : (
+                    <div className="muted small">
+                      {AI_STATUS_LABELS[event.ai_status] || event.ai_status}
+                      {event.ai_error ? `: ${event.ai_error}` : ""}
+                    </div>
+                  )}
+                </div>
+              </article>
+            ))}
+          </div>
+          {items.length < total ? (
+            <div className="center-row">
+              <button className="btn ghost" onClick={loadMore} disabled={loadingMore}>
+                {loadingMore ? "Lade …" : `Mehr laden (${items.length} von ${total})`}
+              </button>
+            </div>
+          ) : null}
+        </>
+      )}
+
+      {selected ? (
+        <EventDetail
+          event={selected}
+          onClose={() => setSelected(null)}
+          onChanged={(updated) => {
+            setSelected(updated);
+            setItems((prev) => prev.map((item) => (item.id === updated.id ? updated : item)));
+            refresh();
+          }}
+          onDeleted={(id) => {
+            setSelected(null);
+            setItems((prev) => prev.filter((item) => item.id !== id));
+            refresh();
+          }}
+        />
+      ) : null}
+    </div>
+  );
+}

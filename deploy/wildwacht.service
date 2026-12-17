@@ -1,0 +1,26 @@
+[Unit]
+Description=WildWacht – RTSP-Wildkamera mit Web-UI
+Documentation=https://github.com/HatchetMan111/WildWachtServer
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=wildwacht
+Group=wildwacht
+WorkingDirectory=/opt/wildwacht
+EnvironmentFile=/opt/wildwacht/.env.runtime
+Environment=PYTHONUNBUFFERED=1
+# PORT kommt aus /opt/wildwacht/.env.runtime (WILDWACHT_PORT)
+ExecStart=/opt/wildwacht/.venv/bin/uvicorn app.main:create_app --factory --host 0.0.0.0 --port ${WILDWACHT_PORT}
+Restart=always
+RestartSec=5
+TimeoutStopSec=20
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+ProtectHome=true
+ReadWritePaths=/var/lib/wildwacht
+
+[Install]
+WantedBy=multi-user.target

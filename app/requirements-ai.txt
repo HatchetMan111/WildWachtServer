@@ -1,0 +1,8 @@
+# Zusätzliche Abhängigkeiten für die echte KI (SpeciesNet / MegaDetector).
+# Torch wird im Installer zuerst als CPU-Variante installiert:
+#   pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
+# Danach:
+#   pip install -r requirements-ai.txt
+# Das Modell (v4.0.3a, ~215 MB + Detector) wird beim ersten Start automatisch
+# von Kaggle/HuggingFace geladen und unter /var/lib/wildwacht/.cache gecacht.
+speciesnet>=5.0.6,<6.0
