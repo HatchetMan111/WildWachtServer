@@ -62,7 +62,7 @@ bash -c "$(wget -qLO - https://raw.githubusercontent.com/HatchetMan111/WildWacht
 
 **Schritt für Schritt nach dem Paste:** Abfragen (Enter = Standard) → Template →
 CT-Erstellung → Pakete/venv/KI/Frontend-Build im CT (dauert einige Minuten,
-Torch/SpeciesNet je nach Leitung) → Dienst starten → Verifikation →
+ONNX Runtime/Modell-Download je nach Leitung) → Dienst starten → Verifikation →
 Zusammenfassung. Danach: UI öffnen, Tab **Kameras**, RTSP-URL eintragen,
 Verbindung testen, speichern. Der erste KI-Lauf lädt das ONNX-Modell
 (~215 MB) einmalig von HuggingFace (WildWacht zeigt den Status unter
@@ -244,7 +244,7 @@ bash -c "$(wget -qLO - https://raw.githubusercontent.com/HatchetMan111/WildWacht
 # Backend-Tests (lokal; ggf. PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 bei alten Plugins)
 PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python3 -m pytest -q
 
-# Installer-Syntax + Shellcheck + Mock-Harness (178 Checks)
+# Installer-Syntax + Shellcheck + Mock-Harness (179 Checks)
 bash -n install/wildwacht.sh
 shellcheck -S warning install/wildwacht.sh
 bash harness/run.sh
@@ -253,23 +253,46 @@ bash harness/run.sh
 cd web && npm ci && npm run build
 ```
 
-Teststatus (17.12.2026, Entwicklungsumgebung):
+Teststatus (17.12.2026):
 
-- **pytest:** 61/61 grün (Bewegung, Arten-Mapping/Parsing, KI-Worker inkl.
+- **pytest:** 62/62 grün (Bewegung, Arten-Mapping/Parsing, KI-Worker inkl.
   Stop/Join-Regression, ONNX-Backend/Geofencing, Retention,
   Kamera-Motion-Trigger, API-CRUD/Filter/CSV, Settings, Static-Fallback)
-- **Mock-Harness:** 178/178 Checks grün (Installer-Optionen, Install-Happy-Path,
+- **Mock-Harness:** 179/179 Checks grün (Installer-Optionen, Install-Happy-Path,
   Storage-/Template-Wahl, KI/`--no-ai`, Update, Status, Uninstall, DNS-Fallback,
-  Fehlerkette)
+  Autostart, Fehlerkette)
 - **Frontend:** Vite-Build erfolgreich; Browser-Smoke-Test (Playwright,
-  Chromium) über alle sechs Reiter inkl. Ereignis-Modal und Mobilansicht ohne
-  Konsolen-/Seitenfehler.
-- **Nicht geprüft:** echter Proxmox-Durchlauf mit Torch/SpeciesNet-Installation
-  und echter RTSP-Kamera (auf dem Entwicklungsrechner nicht verfügbar). Vor
-  Produktivnutzung einmal `install/wildwacht.sh --debug` auf dem PVE-Host
-  laufen lassen und Reboot-Test (`pct reboot <CTID>` + `/health`) durchführen.
+  Chromium) über alle sechs Reiter inkl. Ereignis-Modal, Kamera-Test und
+  Mobilansicht ohne Konsolen-/Seitenfehler.
+- **Echter Proxmox-Lauf (Proxmox VE 9.1.1, Host mit Intel Celeron J4105):**
+  - Frischer One-Liner-Lauf (CT 112, 2 vCPU, 4096 MB, 16 GB `local-lvm`,
+    Default `onboot=1`): Installation ✅, Frontend-Build im CT ✅,
+    ONNX-Runtime 1.32.0 statt Torch installiert (nur **2,6 GB** belegt),
+    Modell-Download von HuggingFace (~215 MB, 214 MB Datei) und Laden ✅.
+  - Echte RTSP-Kamera (Sonoff B1P mit thingino, `rtsp://…@192.168.178.34:554/ch0`):
+    Verbindungstest ✅ (1920×1080), Livebild online ~25–36 fps, Snapshot
+    (1280×720) und MJPEG-Stream ✅, Ereignis mit H264-Clip ✅.
+  - KI-Klassifikation: Testereignis mit Reh-Foto → **Reh** (57 %,
+    *Capreolus capreolus*) nach wenigen Sekunden; Nachtaufnahmen der B1P
+    korrekt als **Leer** (86–99 %) bzw. niedrig-konfident eingeordnet.
+    Reale Inferenzzeit auf dem Celeron J4105: **ca. 3–4 s** pro Ereignis
+    (ONNX-Backend; das PyTorch/MegaDetector-Backend brauchte hier >10 min
+    und ist deshalb nicht mehr Standard).
+  - Update (`--update --id 112 --non-interactive`) ✅, Status (`--status`)
+    ✅, Uninstall (`--uninstall --id 112 --yes`) ✅, Reboot-Test
+    (`pct reboot 112`, gleiche Boot-ID-Prüfung, `/health` nach 2 s, Dienst
+    `active`/`enabled`, KI `ready` aus Cache, Ereignisse erhalten) ✅.
+  - Browser-E2E gegen die laufende Instanz: alle sechs Reiter, Ereignis-Modal
+    („Reh“), Kamera-Verbindungstest und Livebild ohne Konsolenfehler ✅.
+  - Hinweis: Der Test wird mit einer echten B1P-Kamera durchgeführt; das
+    Reh-Testbild wurde für die KI-Verifikation als Ereignis eingespielt, da
+    die Kamera nachts auf den Himmel zeigt. Die Testkamera ist nach dem Test
+    deaktiviert (Nachtrauschen erzeugt sonst viele „Leer“-Ereignisse).
 
 ## Lizenz
 
-MIT – siehe [`LICENSE`](LICENSE). SpeciesNet steht unter Apache-2.0 (Google);
-die Nutzung der Modellgewichte erfolgt über das `speciesnet`-Paket.
+MIT – siehe [`LICENSE`](LICENSE). SpeciesNet steht unter Apache-2.0 (Google).
+Das ONNX-Modell stammt vom HuggingFace-Export
+[`sasakiuri/speciesnet-v4.0.3b-onnx`](https://huggingface.co/sasakiuri/speciesnet-v4.0.3b-onnx)
+(Apache-2.0); Labels, Taxonomie und Geofencing-Regeln (Release 20260609)
+liegen unter `app/data/` (siehe [`app/data/README.md`](app/data/README.md)).
