@@ -5,12 +5,15 @@ ohne Frigate, ohne NVR-Pflicht. WildWacht nimmt Kamerastreams direkt entgegen,
 erkennt Bewegungen, speichert Snapshots (optional kurze H.264-Clips), bestimmt
 Tierarten per KI und zeigt alles in einer **Web-UI mit sechs Reitern**.
 
-**KI-Grundlage:** [SpeciesNet](https://github.com/google/cameratrapai)
-(MegaDetector + Artenklassifikator, Apache-2.0, 65 Mio. Kamerafallen-Bilder,
-2.498 Taxa) mit **Geofencing auf Deutschland (`DEU`)** – erkennt u. a.
-**Reh, Hase, Fuchs, Waschbär, Dachs, Wildschwein, Rot-/Damwild, Igel,
-Eichhörnchen, Stein-/Baummarder, Iltis, Hermelin, Mauswiesel, Marderhund,
-Nutria, Bisam, Luchs, Wolf** sowie Menschen, Fahrzeuge und Vögel.
+**KI-Grundlage:** [SpeciesNet](https://github.com/google/cameratrapai) v4.0.3b
+(Whole-Image-Artenklassifikator, Apache-2.0, 65 Mio. Kamerafallen-Bilder,
+2.498 Taxa) – als **ONNX-Modell mit ONNX Runtime** eingebunden, inklusive
+**Geofencing auf Deutschland (`DEU`)**. Erkennt u. a. **Reh, Hase, Fuchs,
+Waschbär, Dachs, Wildschwein, Rot-/Damwild, Igel, Eichhörnchen,
+Stein-/Baummarder, Iltis, Hermelin, Mauswiesel, Marderhund, Nutria, Bisam,
+Luchs, Wolf** sowie Menschen, Fahrzeuge und Vögel. Durch ONNX statt
+PyTorch/MegaDetector braucht die Analyse **nur wenige Sekunden auf CPU** –
+auch auf schwachen Servern ohne AVX2 (z. B. Celeron J4105: ca. 3–4 s).
 
 > Die KI-Einordnung ist eine Vorschlags- und Filterhilfe, keine Garantie.
 > Ereignisse können in der UI bestätigt, als Fehlalarm markiert oder gelöscht
@@ -50,10 +53,10 @@ bash -c "$(wget -qLO - https://raw.githubusercontent.com/HatchetMan111/WildWacht
 2. erstellt einen **unprivilegierten** LXC (Standard: 2 vCPU, 4096 MB RAM,
    1024 MB Swap, 16 GB Disk, `onboot=1`, `nesting=1,keyctl=1`).
 3. installiert im Container Python-venv + Abhängigkeiten (FastAPI, OpenCV
-   headless, **CPU-Torch + SpeciesNet** – außer bei `--no-ai`), `ffmpeg` und
-   baut das React/Vite-Frontend einmalig mit `npm ci && npm run build`.
+   headless, **ONNX Runtime für SpeciesNet** – außer bei `--no-ai`), `ffmpeg`
+   und baut das React/Vite-Frontend einmalig mit `npm ci && npm run build`.
 4. richtet den Systemuser `wildwacht`, `/var/lib/wildwacht` (SQLite + Medien +
-   Modell-Cache) und die systemd-Unit `wildwacht.service` ein.
+   `models/`) und die systemd-Unit `wildwacht.service` ein.
 5. prüft `/health` (HTTP 200) im Container und vom Host, aktiviert Autostart und
    gibt URL, CT-ID, Ressourcen und nächste Schritte aus.
 
@@ -61,23 +64,26 @@ bash -c "$(wget -qLO - https://raw.githubusercontent.com/HatchetMan111/WildWacht
 CT-Erstellung → Pakete/venv/KI/Frontend-Build im CT (dauert einige Minuten,
 Torch/SpeciesNet je nach Leitung) → Dienst starten → Verifikation →
 Zusammenfassung. Danach: UI öffnen, Tab **Kameras**, RTSP-URL eintragen,
-Verbindung testen, speichern. Der erste KI-Lauf lädt die Modellgewichte
-(WildWacht zeigt den Fortschritt unter **Einstellungen → KI-Erkennung**).
+Verbindung testen, speichern. Der erste KI-Lauf lädt das ONNX-Modell
+(~215 MB) einmalig von HuggingFace (WildWacht zeigt den Status unter
+**Einstellungen → KI-Erkennung**).
 
 ## Ressourcen
 
 | Lastprofil | vCPU | RAM | Disk (CT) |
 |---|---|---|---|
-| Standard (WildWacht + SpeciesNet/Torch, 1–3 Kameras) | 2 | 4096 MB | 16 GB |
+| Standard (WildWacht + SpeciesNet ONNX, 1–3 Kameras) | 2 | 4096 MB | 16 GB |
 | Knapp / ohne KI (`--no-ai --memory 2048 --rootfs 8`) | 2 | 2048 MB | 8 GB |
 | Viele Kameras / längere Aufbewahrung | 2–4 | 4096–8192 MB | 20–32 GB |
 
-Swap-Default: 1024 MB (Puffer für Modellinferenz und den einmaligen
-npm-Build). KI läuft auf CPU (kein GPU-Passthrough in LXC); die Analyse eines
-Bewegungsereignisses dauert je nach CPU einige Sekunden. Für schnelle
-Erkennung empfiehlt sich bei den Kameras ein **Substream** mit geringerer
-Auflösung. Speicherplatz wächst mit Ereignissen/Clips – `retention_days`
-(Standard 30 Tage) räumt automatisch auf.
+Swap-Default: 1024 MB (Puffer für den einmaligen npm-Build). KI läuft auf
+CPU (kein GPU-Passthrough in LXC) über ONNX Runtime – **ohne AVX2-Zwang**:
+auf einem Celeron J4105 (2 vCPU) ca. 3–4 s pro Ereignis, auf modernerer CPU
+unter 1 s. Empfohlen sind 2 vCPU und 4 GB RAM; das ONNX-Modell belegt
+~215 MB Disk (Download beim ersten Start) und ~0,8 GB RAM. Für die Erkennung
+reicht bei den Kameras ein **Substream** mit geringerer Auflösung.
+Speicherplatz wächst mit Ereignissen/Clips – `retention_days` (Standard
+30 Tage) räumt automatisch auf.
 
 ## Optionen
 
@@ -101,7 +107,7 @@ bash -c "$(wget -qLO - .../install/wildwacht.sh)" --id 250 --port 8786 --no-ai -
 | `--privileged` | unprivileged | Privileged Container (nicht empfohlen) |
 | `--force` | – | vorhandenen CT gleichen Hostnamens löschen + neu anlegen |
 | `--port PORT` | 8786 | Web-UI/API-Port (≥ 1024) |
-| `--no-ai` / `--ai` | KI an | KI-Abhängigkeiten nicht installieren / installieren |
+| `--no-ai` / `--ai` | KI an | ONNX Runtime nicht installieren / installieren |
 | `--country CODE` | `DEU` | ISO-3166-1-alpha-3 für SpeciesNet-Geofencing |
 | `--update` | – | Code + Frontend neu bauen, **Daten bleiben** |
 | `--uninstall` | – | CT stoppen + löschen (**Daten gehen verloren**) |
@@ -117,13 +123,13 @@ STORAGE CT_PASSWORD PORT AI_ENABLED COUNTRY HOSTNAME_CT`.
 | Komponente | Aufgabe | Ports |
 |---|---|---|
 | **WildWacht** (FastAPI + SQLite + React-UI) | RTSP-Capture (OpenCV), Bewegungsmelder, Snapshots, optionale H.264-Clips (`ffmpeg`), KI-Worker, REST-API, Web-UI | 8786 (nur LAN/VPN!) |
-| **SpeciesNet** (im venv, User `wildwacht`) | MegaDetector + Artenklassifikator, Geofencing nach Ländercode | ausgehend (erster Modell-Download) |
+| **SpeciesNet ONNX** (ONNX Runtime im venv, User `wildwacht`) | Whole-Image-Artenklassifikator v4.0.3b, Geofencing nach Ländercode | ausgehend (erster Modell-Download von HuggingFace) |
 
 Dateien im Container:
 
 - App/Code: `/opt/wildwacht` (bleibt bei `--update` erhalten)
 - Daten: `/var/lib/wildwacht` (SQLite `wildwacht.sqlite3`, `media/events/…`,
-  Modell-Cache `.cache/`)
+  ONNX-Modell unter `models/`)
 - Runtime-Env: `/opt/wildwacht/.env.runtime` (Modus `640`, enthält Port,
   KI-/Länder-Einstellungen; Kamera-Zugangsdaten stehen in der SQLite-DB)
 - Unit: `/etc/systemd/system/wildwacht.service`
@@ -161,10 +167,20 @@ Dateien im Container:
 
 ## KI & deutsche Arten
 
-- Standard-Backend ist **SpeciesNet** (`speciesnet`-Paket, `torch` CPU). Beim
-  ersten Start lädt es Modellgewichte (Detector + Klassifikator, ~215 MB +
-  Detector) von Kaggle/HuggingFace in den Cache; **einmalige Internetverbindung
-  nötig**, danach offline nutzbar.
+- Standard-Backend ist **SpeciesNet v4.0.3b (ONNX)** über `onnxruntime`
+  (kein PyTorch, kein MegaDetector). Beim ersten Start lädt WildWacht die
+  Modellgewichte (`speciesnet-v4.0.3b-full_image.onnx`, ~215 MB) von
+  HuggingFace nach `/var/lib/wildwacht/models/`; **einmalige
+  Internetverbindung nötig**, danach offline nutzbar. Labels, Taxonomie und
+  Geofencing-Regeln (Release 20260609, Apache-2.0) sind im Repo unter
+  `app/data/` enthalten.
+- Threads: `WILDWACHT_ONNX_THREADS` (Default 2). Modell manuell vorab
+  ablegen: `WILDWACHT_AI_ONNX_FILE=/pfad/modell.onnx` oder eigene URL via
+  `WILDWACHT_AI_ONNX_URL`.
+- Optionales Alt-Backend: `WILDWACHT_AI_BACKEND=speciesnet` nutzt das
+  PyTorch-Paket `speciesnet` (MegaDetector + always_crop-Klassifikator) – nur
+  für leistungsfähige CPUs mit AVX2 und manueller Installation von
+  `torch`/`speciesnet`; der Installer richtet es nicht mehr ein.
 - `--country DEU` aktiviert das Geofencing: unplausible Arten anderer Kontinente
   werden herausgefiltert. Ländercode später in der UI änderbar (z. B. `AUT`,
   `CHE`).
@@ -174,10 +190,12 @@ Dateien im Container:
   von Tieren angezeigt/filterbar.
 - `--no-ai`: keine KI-Abhängigkeiten; Ereignisse werden mit `ai_status =
   disabled` gespeichert. Ein Nachtrag der KI-Installation ist über
-  Installer-Updates nicht vorgesehen – dafür ggf. neu aufsetzen.
+  Installer-Updates nicht vorgesehen – dafür ggf. neu aufsetzen (oder
+  `onnxruntime` im venv nachinstallieren und `WILDWACHT_AI_ENABLED=1` setzen).
 - Modell-Fehler (z. B. kein Download möglich) sieht man in der UI; die
   Ereignisse bleiben mit `ai_status = pending` erhalten und werden nachgeladen,
-  sobald das Modell bereit ist.
+  sobald das Modell bereit ist. „Modell erneut laden“ setzt einen Fehler zurück
+  und startet den Download erneut.
 
 ## Update / Status / Deinstall
 
@@ -213,9 +231,9 @@ bash -c "$(wget -qLO - https://raw.githubusercontent.com/HatchetMan111/WildWacht
 
 | Thema | Hinweis |
 |---|---|
-| KI auf CPU | Torch/SpeciesNet laufen ohne GPU; erste Inferenz nach Modellstart dauert einige Sekunden. CPU-Kerne/Threads in `WILDWACHT_TORCH_THREADS` (Default 2) steuerbar. |
-| Modell-Download | Erster Start braucht Internet (Kaggle/HuggingFace); Modell-Cache in `/var/lib/wildwacht/.cache`. Bei blockiertem Egress vorab klären. |
-| Disk | Torch + SpeciesNet + Modelle belegen mehrere GB; Default 16 GB. Medien wachsen mit Aufbewahrung. |
+| KI auf CPU | SpeciesNet läuft als ONNX-Modell über ONNX Runtime ohne GPU und ohne AVX2-Pflicht; auf einem Celeron J4105 ca. 3–4 s pro Ereignis. Threads in `WILDWACHT_ONNX_THREADS` (Default 2) steuerbar. |
+| Modell-Download | Erster Start braucht Internet zu `huggingface.co` (~215 MB); Modell wird in `/var/lib/wildwacht/models/` gecacht. Bei blockiertem Egress Modell vorab ablegen (`WILDWACHT_AI_ONNX_FILE`). |
+| Disk | ONNX Runtime (~20 MB) + Modell (~215 MB); Default 16 GB reicht komfortabel. Medien wachsen mit Aufbewahrung. |
 | DNS | Installer prüft DNS im CT und setzt bei Bedarf einen Fallback in `/etc/resolv.conf` (wie Community-Scripts). |
 | RTSP-URL | Zugangsdaten mit Sonderzeichen URL-encoden (`@`, `:`, `/`); Substream nutzen. `POST /api/cameras/test` prüft die Verbindung. |
 | Kein Login | UI nur im LAN/VPN betreiben; keine Portfreigabe nach außen. |
@@ -237,7 +255,8 @@ cd web && npm ci && npm run build
 
 Teststatus (17.12.2026, Entwicklungsumgebung):
 
-- **pytest:** 52/52 grün (Bewegung, Arten-Mapping/Parsing, KI-Worker, Retention,
+- **pytest:** 61/61 grün (Bewegung, Arten-Mapping/Parsing, KI-Worker inkl.
+  Stop/Join-Regression, ONNX-Backend/Geofencing, Retention,
   Kamera-Motion-Trigger, API-CRUD/Filter/CSV, Settings, Static-Fallback)
 - **Mock-Harness:** 178/178 Checks grün (Installer-Optionen, Install-Happy-Path,
   Storage-/Template-Wahl, KI/`--no-ai`, Update, Status, Uninstall, DNS-Fallback,

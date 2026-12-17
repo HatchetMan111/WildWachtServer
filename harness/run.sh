@@ -188,14 +188,14 @@ case "$cmd" in
           if [[ -f "$STATE/setup_fail" ]]; then echo "mock: setup-inner.sh fehlgeschlagen" >&2; exit 1; fi
           mkdir -p "$STATE/$id.opt"
           echo "<html>mock</html>" > "$STATE/$id.opt/index.html"
-          printf 'PYTHON_VERSION=3.11.2\nSPECIESNET_VERSION=%s\nAI_ENABLED=%s\nCOUNTRY=%s\n' \
-            "$([[ "${AI_ENABLED:-1}" == "1" ]] && echo 5.0.6 || echo "nicht installiert")" \
+          printf 'PYTHON_VERSION=3.11.2\nONNXRUNTIME_VERSION=%s\nAI_ENABLED=%s\nCOUNTRY=%s\n' \
+            "$([[ "${AI_ENABLED:-1}" == "1" ]] && echo 1.32.0 || echo "nicht installiert")" \
             "${AI_ENABLED:-1}" "${COUNTRY:-DEU}" > "$STATE/$id.versions"
           cat > "$STATE/$id.env" <<ENV
 WILDWACHT_PORT=${PORT:-8786}
 WILDWACHT_DATA_DIR=/var/lib/wildwacht
 WILDWACHT_AI_ENABLED=${AI_ENABLED:-1}
-WILDWACHT_AI_BACKEND=$([[ "${AI_ENABLED:-1}" == "1" ]] && echo speciesnet || echo none)
+WILDWACHT_AI_BACKEND=$([[ "${AI_ENABLED:-1}" == "1" ]] && echo onnx || echo none)
 WILDWACHT_COUNTRY=${COUNTRY:-DEU}
 ENV
           {
@@ -421,11 +421,11 @@ seed_installed() { # <id> [port] [ai] [country]
 WILDWACHT_PORT=${port}
 WILDWACHT_DATA_DIR=/var/lib/wildwacht
 WILDWACHT_AI_ENABLED=${ai}
-WILDWACHT_AI_BACKEND=$([[ "$ai" == "1" ]] && echo speciesnet || echo none)
+WILDWACHT_AI_BACKEND=$([[ "$ai" == "1" ]] && echo onnx || echo none)
 WILDWACHT_COUNTRY=${country}
 ENV
-  printf 'PYTHON_VERSION=3.11.2\nSPECIESNET_VERSION=%s\nAI_ENABLED=%s\nCOUNTRY=%s\n' \
-    "$([[ "$ai" == "1" ]] && echo 5.0.6 || echo "nicht installiert")" "$ai" "$country" > "$STATE/$id.versions"
+  printf 'PYTHON_VERSION=3.11.2\nONNXRUNTIME_VERSION=%s\nAI_ENABLED=%s\nCOUNTRY=%s\n' \
+    "$([[ "$ai" == "1" ]] && echo 1.32.0 || echo "nicht installiert")" "$ai" "$country" > "$STATE/$id.versions"
   touch "$STATE/$id.service-active"
 }
 
@@ -534,7 +534,8 @@ assert_exit 0
 assert_out "Container 200 erstellt"
 assert_out "WildWacht ist bereit!"
 assert_out "Web-UI:        http://10.120.5.201:8786"
-assert_out "SpeciesNet 5.0.6"
+assert_out "SpeciesNet v4.0.3b"
+assert_out "ONNX Runtime 1.32.0"
 assert_out "Geofencing DEU"
 assert_out "Python:        3.11.2"
 assert_calls 1 "pct create 200 local:vztmpl/debian-12-standard_12.12-1_amd64.tar.zst"
@@ -552,10 +553,9 @@ assert_file "$STATE/pushed/setup-inner.sh"
 assert_fcontains "$STATE/pushed/setup-inner.sh" "python3 -m venv /opt/wildwacht/.venv"
 assert_fcontains "$STATE/pushed/setup-inner.sh" "--no-install-recommends"
 assert_fcontains "$STATE/pushed/setup-inner.sh" "deb.nodesource.com/setup_22.x"
-assert_fcontains "$STATE/pushed/setup-inner.sh" "download.pytorch.org/whl/cpu"
+assert_fcontains "$STATE/pushed/setup-inner.sh" "onnxruntime"
 assert_fcontains "$STATE/pushed/setup-inner.sh" "requirements-ai.txt"
-assert_fcontains "$STATE/pushed/setup-inner.sh" "speciesnet"
-assert_fcontains "$STATE/pushed/setup-inner.sh" "opencv-python-headless"
+assert_fcontains "$STATE/pushed/setup-inner.sh" "ONNX Runtime"
 assert_fcontains "$STATE/pushed/setup-inner.sh" "npm ci --no-audit --no-fund"
 assert_fcontains "$STATE/pushed/setup-inner.sh" "npm run build"
 assert_fcontains "$STATE/pushed/setup-inner.sh" "ffmpeg"
@@ -571,7 +571,7 @@ assert_calls 1 "COUNTRY=DEU"
 assert_file "$STATE/200.env"
 assert_fcontains "$STATE/200.env" "WILDWACHT_PORT=8786"
 assert_fcontains "$STATE/200.env" "WILDWACHT_AI_ENABLED=1"
-assert_fcontains "$STATE/200.env" "WILDWACHT_AI_BACKEND=speciesnet"
+assert_fcontains "$STATE/200.env" "WILDWACHT_AI_BACKEND=onnx"
 assert_fcontains "$STATE/200.env" "WILDWACHT_COUNTRY=DEU"
 assert_calls 1 "pct exec 200 -- systemctl is-active --quiet wildwacht"
 
@@ -719,7 +719,7 @@ run --status
 assert_exit 0
 assert_out "Container:  200 (wildwacht) – running"
 assert_out "Service:    wildwacht läuft"
-assert_out "Python 3.11.2 · SpeciesNet 5.0.6 · KI 1"
+assert_out "Python 3.11.2 · ONNX Runtime 1.32.0 · KI 1"
 assert_out "Web-UI:     http://10.120.5.201:8786  (HTTP 200)"
 
 t "status stopped"

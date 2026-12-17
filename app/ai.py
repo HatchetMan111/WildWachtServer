@@ -15,6 +15,7 @@ from .species import (
     species_label_for_event,
 )
 from .storage import media_file, unlink_event_files
+from .ai_onnx import OnnxSpeciesNetBackend
 
 log = logging.getLogger("wildwacht.ai")
 
@@ -113,8 +114,8 @@ def parse_speciesnet_predictions(data: dict) -> dict:
             alternatives=[],
             raw=prediction,
         )
-    if category in {"unknown", "blank"}:
-        category = "blank" if not detections else "unknown"
+    if category == "unknown" and not detections:
+        category = "blank"
     if category == "animal" and common.lower() == "blank":
         category = "blank"
 
@@ -213,6 +214,10 @@ class SpeciesNetBackend:
         self._model = None
         self.loaded_model = ""
 
+    def reset(self) -> None:
+        self._model = None
+        self.loaded_model = ""
+
     def load(self) -> None:
         import os
 
@@ -268,6 +273,7 @@ class AIService:
         enabled: bool = True,
         backend: str = "speciesnet",
         model_name: str = "",
+        model_dir: Path | str | None = None,
         country: str = "DEU",
         mock_species: str = "Red fox",
         mock_confidence: float = 0.92,
@@ -280,13 +286,16 @@ class AIService:
         self._loaded_at: str | None = None
         self._message = "KI deaktiviert" if not self.enabled else "Noch nicht geladen"
         self._state = "disabled" if not self.enabled else "idle"
-        self._backend: MockBackend | SpeciesNetBackend | None = None
+        self._backend: MockBackend | SpeciesNetBackend | OnnxSpeciesNetBackend | None = None
         if self.enabled:
             if backend == "mock":
                 self._backend = MockBackend(mock_species, mock_confidence)
-            else:
+            elif backend in {"speciesnet", "torch"}:
                 self._backend = SpeciesNetBackend(model_name)
                 self.backend_name = "speciesnet"
+            else:
+                self._backend = OnnxSpeciesNetBackend(model_name, model_dir=model_dir)
+                self.backend_name = self._backend.name
         if autoload and self.enabled:
             self.start_loading()
 
@@ -337,9 +346,9 @@ class AIService:
     def reload(self) -> dict:
         """Setzt ein fehlgeschlagenes Modell zurück und lädt es erneut."""
         if self.enabled and self._backend is not None and self.status()["state"] == "error":
-            if isinstance(self._backend, SpeciesNetBackend):
-                self._backend._model = None
-                self._backend.loaded_model = ""
+            reset = getattr(self._backend, "reset", None)
+            if callable(reset):
+                reset()
             with self._lock:
                 self._state = "idle"
                 self._message = "Neu laden …"
@@ -390,20 +399,20 @@ class AIWorker(threading.Thread):
         self.ai = ai
         self.media_dir = Path(media_dir)
         self.poll_interval = poll_interval
-        self._stop = stop_event or threading.Event()
+        self._stop_event = stop_event or threading.Event()
 
     def stop(self) -> None:
-        self._stop.set()
+        self._stop_event.set()
 
     def run(self) -> None:
-        while not self._stop.is_set():
+        while not self._stop_event.is_set():
             try:
                 processed = self.process_once()
             except Exception:  # noqa: BLE001 - Worker darf nicht sterben
                 log.exception("Fehler im KI-Worker")
                 processed = False
             if not processed:
-                self._stop.wait(self.poll_interval)
+                self._stop_event.wait(self.poll_interval)
 
     def process_once(self) -> bool:
         if not self.ai.enabled or self.ai.status()["state"] != "ready":
@@ -461,18 +470,18 @@ class RetentionWorker(threading.Thread):
         self.db = db
         self.media_dir = Path(media_dir)
         self.interval = max(60, int(interval))
-        self._stop = stop_event or threading.Event()
+        self._stop_event = stop_event or threading.Event()
 
     def stop(self) -> None:
-        self._stop.set()
+        self._stop_event.set()
 
     def run(self) -> None:
-        while not self._stop.is_set():
+        while not self._stop_event.is_set():
             try:
                 self.cleanup_once()
             except Exception:  # noqa: BLE001
                 log.exception("Fehler beim Aufräumen alter Ereignisse")
-            self._stop.wait(self.interval)
+            self._stop_event.wait(self.interval)
 
     def cleanup_once(self) -> int:
         settings = self.db.get_settings()

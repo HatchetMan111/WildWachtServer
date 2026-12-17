@@ -8,7 +8,7 @@ __pycache__/
 .venv/
 
 # Laufzeitdaten / Logs
-data/
+//data/
 *.log
 *.sqlite3
 *.sqlite3-wal

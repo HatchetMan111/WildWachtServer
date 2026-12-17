@@ -105,7 +105,7 @@ class CameraWorker(threading.Thread):
         self.manager = manager
         self.camera = dict(camera)
         self.camera_id = int(camera["id"])
-        self._stop = threading.Event()
+        self._stop_event = threading.Event()
         self._lock = threading.Lock()
         self._latest_jpeg: bytes | None = None
         self._latest_at: str | None = None
@@ -135,7 +135,7 @@ class CameraWorker(threading.Thread):
             return self._latest_jpeg
 
     def stop(self) -> None:
-        self._stop.set()
+        self._stop_event.set()
 
     # ── Hauptschleife ──────────────────────────────────────────────────────
     def run(self) -> None:
@@ -143,7 +143,7 @@ class CameraWorker(threading.Thread):
             self.state = "error"
             self.last_error = "OpenCV ist nicht installiert"
             return
-        while not self._stop.is_set():
+        while not self._stop_event.is_set():
             cap = None
             try:
                 self.state = "connecting"
@@ -155,11 +155,11 @@ class CameraWorker(threading.Thread):
                 if not cap or not cap.isOpened():
                     self.state = "offline"
                     self.last_error = "Verbindung fehlgeschlagen"
-                    self._stop.wait(5)
+                    self._stop_event.wait(5)
                     continue
                 self.state = "online"
                 self._fps_since = time.monotonic()
-                while not self._stop.is_set():
+                while not self._stop_event.is_set():
                     ok, frame = cap.read()
                     if not ok or frame is None:
                         self.state = "offline"
@@ -177,8 +177,8 @@ class CameraWorker(threading.Thread):
                     except Exception:
                         pass
                 self._finish_clip()
-                if not self._stop.is_set():
-                    self._stop.wait(3)
+                if not self._stop_event.is_set():
+                    self._stop_event.wait(3)
         self._finish_clip()
 
     def _process_frame(self, frame) -> None:
@@ -322,7 +322,7 @@ class CameraWorker(threading.Thread):
             "-c:v",
             "libx264",
             "-preset",
-            "veryfast",
+            "ultrafast",
             "-crf",
             "28",
             "-pix_fmt",
@@ -386,7 +386,7 @@ class CameraWorker(threading.Thread):
         except OSError:
             pass
         try:
-            proc.wait(timeout=15)
+            proc.wait(timeout=60)
         except subprocess.TimeoutExpired:
             proc.kill()
             proc.wait(timeout=5)

@@ -7,7 +7,7 @@
 #  eigenständige Wildkamera-/Tierbeobachtungs-App für RTSP-Streams:
 #    - FastAPI-Backend + SQLite: RTSP-Capture (OpenCV), Bewegungsmelder,
 #      Snapshots, optionale H.264-Clips (ffmpeg)
-#    - KI: SpeciesNet (MegaDetector + Artenklassifikator, Geofencing DEU) –
+#    - KI: SpeciesNet v4.0.3b (ONNX Runtime, Geofencing DEU) –
 #      erkennt Reh, Hase, Fuchs, Waschbär, Dachs, Wildschwein usw.
 #    - React/Vite-Web-UI mit Reitern: Übersicht, Live, Ereignisse, Arten,
 #      Kameras, Einstellungen (kein Frigate/NVR nötig)
@@ -50,13 +50,13 @@ UPSTREAM_TARBALL_URL="https://codeload.github.com/${UPSTREAM_OWNER}/${UPSTREAM_R
 # shellcheck disable=SC2016  # Absicht: Literal für Ausgabe/Hinweise
 ONE_LINER='bash -c "$(wget -qLO - https://raw.githubusercontent.com/HatchetMan111/WildWachtServer/main/install/wildwacht.sh)"'
 
-# Container-Defaults: Python + KI (SpeciesNet/Torch) + einmaliger Node-Build
+# Container-Defaults: Python + KI (ONNX Runtime) + einmaliger Node-Build
 CT_ID="${CTID:-}"
 CT_HOSTNAME="${HOSTNAME_CT:-${CT_HOSTNAME:-wildwacht}}"
 CT_STORAGE="${STORAGE:-}"
-CT_ROOTFS="${DISK:-16}"                  # GB – Debian + venv + Torch + Modelle + Medien
+CT_ROOTFS="${DISK:-16}"                  # GB – Debian + venv + ONNX-Modell + Medien
 CT_CORES="${CPU:-2}"                     # vCPU – Build + RTSP-Decode + KI-Inferenz
-CT_MEMORY="${RAM:-4096}"                 # MB – PyTorch + SpeciesNet (~2 GB) + Web
+CT_MEMORY="${RAM:-4096}"                 # MB – ONNX Runtime + Modell + Web (~1 GB)
 CT_SWAP="${SWAP:-1024}"                  # MB – Puffer für Modell/Inferenz
 CT_BRIDGE="${BRIDGE:-vmbr0}"
 CT_IP="${STATIC_IP:-}"
@@ -179,7 +179,7 @@ Container:
 
 App:
   --port PORT          Web-UI/API-Port im Container (Default: ${APP_PORT}, min. 1024)
-  --no-ai              KI (SpeciesNet/Torch) NICHT installieren – spart RAM/Disk,
+  --no-ai              KI (SpeciesNet ONNX) NICHT installieren – spart RAM/Disk,
                        Ereignisse werden dann ohne Artbestimmung aufgezeichnet
   --ai                 KI installieren (Default)
   --country CODE       ISO-3166-1-alpha-3 für KI-Geofencing (Default: ${COUNTRY}, z. B. DEU)
@@ -593,7 +593,7 @@ prompt_install_options() {
   ask_text "Root-Passwort für den Container (leer = generieren)" "" input
   if [[ -n "$input" ]]; then CT_PASSWORD="$input"; fi
 
-  if ask_yes_no "KI (SpeciesNet/Torch) installieren? (RAM/Disk ~4 GB)" "j"; then
+  if ask_yes_no "KI (SpeciesNet ONNX) installieren? (Modell ~215 MB Download)" "j"; then
     AI_ENABLED="1"
   else
     AI_ENABLED="0"
@@ -723,17 +723,15 @@ python3 -m venv /opt/wildwacht/.venv
 /opt/wildwacht/.venv/bin/pip install --quiet --upgrade pip wheel
 /opt/wildwacht/.venv/bin/pip install --quiet -r /opt/wildwacht/app/requirements.txt
 
-SPECIESNET_VERSION="nicht installiert"
+ONNXRUNTIME_VERSION="nicht installiert"
 if [[ "$AI_ENABLED" == "1" ]]; then
-  echo ">>> KI-Abhängigkeiten (CPU-Torch + SpeciesNet; kann einige Minuten dauern) ..."
-  /opt/wildwacht/.venv/bin/pip install --quiet torch torchvision --index-url https://download.pytorch.org/whl/cpu
+  echo ">>> KI-Abhängigkeiten (ONNX Runtime; klein & schnell) ..."
   /opt/wildwacht/.venv/bin/pip install --quiet -r /opt/wildwacht/app/requirements-ai.txt
-  # opencv-python-Leak (über yolov5/speciesnet) bereinigen – headless ist Pflicht im LXC
-  /opt/wildwacht/.venv/bin/pip uninstall -y opencv-python >/dev/null 2>&1 || true
-  /opt/wildwacht/.venv/bin/pip install --quiet --force-reinstall --no-deps "opencv-python-headless>=4.10,<6.0"
-  SPECIESNET_VERSION=$(/opt/wildwacht/.venv/bin/pip show speciesnet 2>/dev/null \
+  ONNXRUNTIME_VERSION=$(/opt/wildwacht/.venv/bin/pip show onnxruntime 2>/dev/null \
     | awk '/^Version:/ {print $2; exit}' || true)
-  echo "    SpeciesNet: ${SPECIESNET_VERSION:-unbekannt}"
+  echo "    ONNX Runtime: ${ONNXRUNTIME_VERSION:-unbekannt}"
+  # Alte PyTorch/SpeciesNet-Pakete früherer Versionen entfernen (nicht mehr benötigt)
+  /opt/wildwacht/.venv/bin/pip uninstall -y torch torchvision speciesnet timm kagglehub yolov5 ultralytics >/dev/null 2>&1 || true
 else
   echo ">>> KI übersprungen (--no-ai): Ereignisse werden ohne Artbestimmung gespeichert."
 fi
@@ -757,7 +755,7 @@ echo "    Frontend gebaut."
 
 {
   echo "PYTHON_VERSION=$(python3 -c 'import sys; print("%d.%d.%d" % sys.version_info[:3])')"
-  echo "SPECIESNET_VERSION=${SPECIESNET_VERSION}"
+  echo "ONNXRUNTIME_VERSION=${ONNXRUNTIME_VERSION}"
   echo "AI_ENABLED=${AI_ENABLED}"
   echo "COUNTRY=${COUNTRY}"
 } > /opt/wildwacht/.versions
@@ -770,10 +768,10 @@ cat > /opt/wildwacht/.env.runtime <<ENVEOF
 WILDWACHT_PORT=${PORT}
 WILDWACHT_DATA_DIR=/var/lib/wildwacht
 WILDWACHT_AI_ENABLED=${AI_ENABLED}
-WILDWACHT_AI_BACKEND=$([[ "$AI_ENABLED" == "1" ]] && echo "speciesnet" || echo "none")
+WILDWACHT_AI_BACKEND=$([[ "$AI_ENABLED" == "1" ]] && echo "onnx" || echo "none")
 WILDWACHT_COUNTRY=${COUNTRY}
 WILDWACHT_CLIP_ENABLED=true
-WILDWACHT_TORCH_THREADS=2
+WILDWACHT_ONNX_THREADS=2
 HOME=/var/lib/wildwacht
 XDG_CACHE_HOME=/var/lib/wildwacht/.cache
 PYTHONUNBUFFERED=1
@@ -902,7 +900,7 @@ ${diag}
 # ── Zusammenfassung ────────────────────────────────────────────────────────
 print_summary() {
   header "🦌 WildWacht ist bereit!"
-  local ct_ip="" storage_info="" versions="" py_ver="?" speciesnet_ver="nicht installiert" ai_ver="?"
+  local ct_ip="" storage_info="" versions="" py_ver="?" onnx_ver="nicht installiert" ai_ver="?"
   ct_ip=$(get_ct_ip "$CT_ID")
   if [[ -z "$ct_ip" ]]; then ct_ip="<IP-ADRESSE>"; fi
   storage_info=$(pct config "$CT_ID" 2>/dev/null \
@@ -910,7 +908,7 @@ print_summary() {
   if [[ -z "$storage_info" ]]; then storage_info="$CT_STORAGE"; fi
   versions=$(get_installed_versions "$CT_ID" || true)
   py_ver=$(printf '%s\n' "$versions" | sed -n 's/^PYTHON_VERSION=//p' | head -n1)
-  speciesnet_ver=$(printf '%s\n' "$versions" | sed -n 's/^SPECIESNET_VERSION=//p' | head -n1)
+  onnx_ver=$(printf '%s\n' "$versions" | sed -n 's/^ONNXRUNTIME_VERSION=//p' | head -n1)
   ai_ver=$(printf '%s\n' "$versions" | sed -n 's/^AI_ENABLED=//p' | head -n1)
 
   echo ""
@@ -922,7 +920,7 @@ print_summary() {
     echo -e "  ${GN}  🔑 Root-PW (CT):  ${CT_PASSWORD}${CL}"
   fi
   if [[ "$ai_ver" == "1" ]]; then
-    echo -e "  ${GN}  🧠 KI:            SpeciesNet ${speciesnet_ver:-?} · Geofencing ${COUNTRY}${CL}"
+    echo -e "  ${GN}  🧠 KI:            SpeciesNet v4.0.3b · ONNX Runtime ${onnx_ver:-?} · Geofencing ${COUNTRY}${CL}"
   else
     echo -e "  ${GN}  🧠 KI:            deaktiviert (--no-ai) – Ereignisse ohne Artbestimmung${CL}"
   fi
@@ -939,8 +937,8 @@ print_summary() {
   echo "     Verbindung testen und speichern."
   echo "  3. Tab „Live“ und „Ereignisse“ prüfen – Bewegung löst Aufnahme + KI-Analyse aus."
   if [[ "$ai_ver" == "1" ]]; then
-    echo "  4. Erster KI-Lauf lädt SpeciesNet-Gewichte (~215 MB + Detector) nach /var/lib/wildwacht/.cache;"
-    echo "     Fortschritt unter Tab „Einstellungen“ → KI-Status."
+    echo "  4. Erster KI-Lauf lädt das SpeciesNet-ONNX-Modell (~215 MB) einmalig von HuggingFace"
+    echo "     nach /var/lib/wildwacht/models; Fortschritt unter Tab „Einstellungen“ → KI-Status."
   fi
   echo ""
   echo -e "  ${CY}Nützliche Befehle (exakt kopierbar):${CL}"
@@ -1137,13 +1135,13 @@ do_status() {
     info "Logs:       pct exec ${ct_id} -- journalctl -u ${SERVICE_NAME} -e"
   fi
 
-  local versions="" py_ver="" speciesnet_ver="" ai_ver=""
+  local versions="" py_ver="" onnx_ver="" ai_ver=""
   versions=$(get_installed_versions "$ct_id" || true)
   py_ver=$(printf '%s\n' "$versions" | sed -n 's/^PYTHON_VERSION=//p' | head -n1)
-  speciesnet_ver=$(printf '%s\n' "$versions" | sed -n 's/^SPECIESNET_VERSION=//p' | head -n1)
+  onnx_ver=$(printf '%s\n' "$versions" | sed -n 's/^ONNXRUNTIME_VERSION=//p' | head -n1)
   ai_ver=$(printf '%s\n' "$versions" | sed -n 's/^AI_ENABLED=//p' | head -n1)
-  if [[ -n "$py_ver" || -n "$speciesnet_ver" ]]; then
-    info "Version:    Python ${py_ver:-?} · SpeciesNet ${speciesnet_ver:-?} · KI ${ai_ver:-?}"
+  if [[ -n "$py_ver" || -n "$onnx_ver" ]]; then
+    info "Version:    Python ${py_ver:-?} · ONNX Runtime ${onnx_ver:-?} · KI ${ai_ver:-?}"
   else
     warn "Version:    nicht ermittelbar (App installiert?)"
   fi

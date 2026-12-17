@@ -215,6 +215,7 @@ def create_app(
         enabled=settings.ai_enabled,
         backend=settings.ai_backend,
         model_name=settings.ai_model,
+        model_dir=settings.data_dir / "models",
         country=settings.country,
         mock_species=settings.mock_species,
         mock_confidence=settings.mock_confidence,

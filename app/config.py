@@ -51,8 +51,8 @@ class Settings:
     host: str = "0.0.0.0"
     workers: bool = True
     ai_enabled: bool = True
-    ai_backend: str = "speciesnet"  # speciesnet | mock | none
-    ai_model: str = ""  # leer = SpeciesNet DEFAULT_MODEL
+    ai_backend: str = "onnx"  # onnx (schnell) | speciesnet (PyTorch) | mock | none
+    ai_model: str = ""  # optional: lokaler ONNX-Pfad/URL bzw. SpeciesNet-Modellname
     country: str = "DEU"
     mock_species: str = "Red fox"
     mock_confidence: float = 0.92
@@ -88,13 +88,17 @@ def load_settings() -> Settings:
             str(Path(__file__).resolve().parent / "static"),
         )
     ).expanduser()
-    backend = os.environ.get("WILDWACHT_AI_BACKEND", "speciesnet").strip().lower()
+    backend = os.environ.get("WILDWACHT_AI_BACKEND", "onnx").strip().lower()
     ai_enabled = _env_bool("WILDWACHT_AI_ENABLED", True)
     if backend in {"none", "off", "disabled", "0", "false"}:
         ai_enabled = False
         backend = "none"
-    if backend not in {"speciesnet", "mock"}:
+    elif backend in {"onnx", "speciesnet-onnx", "onnxruntime"}:
+        backend = "onnx"
+    elif backend in {"speciesnet", "torch"}:
         backend = "speciesnet"
+    elif backend != "mock":
+        backend = "onnx"
 
     return Settings(
         data_dir=data_dir,

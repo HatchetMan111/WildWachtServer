@@ -1,4 +1,4 @@
-import { formatDateTime, formatPercent, formatRelative, dayLabel, dayShort, AI_STATE_LABELS } from "../format.js";
+import { formatDateTime, formatPercent, formatRelative, dayLabel, dayShort, AI_STATE_LABELS, aiBackendLabel } from "../format.js";
 import { ConfidenceBar, ErrorBox, Spinner } from "./ui.jsx";
 
 export default function Overview({ overview, error, onReload, onNavigate }) {
@@ -251,7 +251,7 @@ export default function Overview({ overview, error, onReload, onNavigate }) {
             {ai ? (
               <div className="kv-list">
                 <div><span className="muted">Zustand</span><span>{AI_STATE_LABELS[ai.state] || ai.state}</span></div>
-                <div><span className="muted">Backend</span><span>{ai.backend}</span></div>
+                <div><span className="muted">Backend</span><span>{aiBackendLabel(ai.backend)}</span></div>
                 <div><span className="muted">Land</span><span>{ai.country}</span></div>
                 {ai.loaded_at ? <div><span className="muted">Geladen</span><span>{formatDateTime(ai.loaded_at)}</span></div> : null}
                 {ai.message ? <div className="kv-note">{ai.message}</div> : null}

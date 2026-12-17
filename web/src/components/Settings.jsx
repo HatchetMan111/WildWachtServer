@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { api } from "../api.js";
-import { AI_STATE_LABELS, formatDateTime } from "../format.js";
+import { AI_STATE_LABELS, aiBackendLabel, formatDateTime } from "../format.js";
 import { ErrorBox, Spinner, StatusPill } from "./ui.jsx";
 
 function formatUptime(seconds) {
@@ -192,16 +192,16 @@ export default function Settings({ onChanged }) {
             <div className="panel-head">
               <div>
                 <h2>KI-Erkennung</h2>
-                <p className="muted small">SpeciesNet (MegaDetector + Artenklassifikator)</p>
+                <p className="muted small">SpeciesNet – Artenklassifikation mit Geofencing</p>
               </div>
               <StatusPill state={aiState} labels={AI_STATE_LABELS} toneMap={AI_TONES} />
             </div>
             {ai ? (
               <>
                 <div className="kv-list">
-                  <div><span className="muted">Backend</span><span>{ai.backend}</span></div>
+                  <div><span className="muted">Backend</span><span>{aiBackendLabel(ai.backend)}</span></div>
                   <div><span className="muted">Geofencing</span><span>{ai.country}</span></div>
-                  <div><span className="muted">Modell</span><span className="break">{ai.model || "Standard (v4.0.3a)"}</span></div>
+                  <div><span className="muted">Modell</span><span className="break">{ai.model || "SpeciesNet v4.0.3b ONNX"}</span></div>
                   <div><span className="muted">Warteschlange</span><span>{ai.pending ?? 0} ausstehend</span></div>
                   {ai.loaded_at ? (
                     <div><span className="muted">Geladen</span><span>{formatDateTime(ai.loaded_at)}</span></div>
@@ -218,9 +218,9 @@ export default function Settings({ onChanged }) {
                   </button>
                 ) : null}
                 <p className="muted small">
-                  Beim ersten Start lädt SpeciesNet die Modellgewichte herunter (einige Minuten,
-                  danach lokal gecacht). Ereignisse werden sofort gespeichert und nach der
-                  Klassifikation ergänzt.
+                  Beim ersten Start lädt WildWacht das SpeciesNet-ONNX-Modell (~215 MB) einmalig
+                  herunter (danach lokal gecacht). Ereignisse werden sofort gespeichert und nach der
+                  Klassifikation ergänzt – auf CPU meist in wenigen Sekunden pro Ereignis.
                 </p>
               </>
             ) : null}

@@ -83,3 +83,14 @@ export const AI_STATUS_LABELS = {
   error: "KI-Fehler",
   disabled: "KI aus",
 };
+
+export const AI_BACKEND_LABELS = {
+  "speciesnet-onnx": "SpeciesNet (ONNX, schnell)",
+  speciesnet: "SpeciesNet (PyTorch)",
+  mock: "Test-Mock",
+  none: "Deaktiviert",
+};
+
+export function aiBackendLabel(backend) {
+  return AI_BACKEND_LABELS[backend] || backend || "–";
+}

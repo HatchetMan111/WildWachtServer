@@ -211,3 +211,44 @@ def test_camera_worker_without_ai_sets_disabled(tmp_path):
     items, total = db.list_events()
     assert total == 1
     assert items[0]["ai_status"] == "disabled"
+
+
+def test_ai_and_retention_worker_stop_join(tmp_path):
+    """Regression: threading.Thread._stop darf nicht durch ein Event ersetzt werden."""
+    db = Database(tmp_path / "db.sqlite3")
+    media = tmp_path / "media"
+    media.mkdir()
+    service = AIService(enabled=True, backend="mock")
+    service.start_loading()
+    assert service.wait_until_ready(2.0)
+    ai_worker = AIWorker(db, service, media, poll_interval=0.05)
+    ai_worker.start()
+    ai_worker.stop()
+    ai_worker.join(timeout=2)
+    assert not ai_worker.is_alive()
+
+    from app.ai import RetentionWorker
+
+    worker = RetentionWorker(db, media, interval=60)
+    worker.start()
+    worker.stop()
+    worker.join(timeout=2)
+    assert not worker.is_alive()
+
+
+def test_camera_worker_stop_event_does_not_shadow_thread_stop(tmp_path):
+    settings = Settings(
+        data_dir=tmp_path / "data",
+        db_path=tmp_path / "db.sqlite3",
+        media_dir=tmp_path / "media",
+        static_dir=tmp_path / "static",
+        workers=False,
+        ai_enabled=False,
+    )
+    db = Database(settings.db_path)
+    camera = db.create_camera(name="Test", rtsp_url="rtsp://x/y")
+    manager = _FakeManager(db, settings.media_dir, settings, ai_enabled=False)
+    worker = CameraWorker(manager, camera)
+    assert callable(worker._stop)  # Thread._stop ist nicht überschattet
+    worker.stop()
+    assert worker._stop_event.is_set()
