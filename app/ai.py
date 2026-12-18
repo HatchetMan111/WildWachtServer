@@ -414,7 +414,43 @@ class AIWorker(threading.Thread):
             if not processed:
                 self._stop_event.wait(self.poll_interval)
 
+    @staticmethod
+    def _result_rank(result: dict) -> tuple[int, float]:
+        category = result.get("category") or "unknown"
+        rank = {
+            "animal": 4,
+            "person": 3,
+            "vehicle": 3,
+            "unknown": 2,
+            "blank": 1,
+        }.get(category, 0)
+        return rank, float(result.get("confidence") or 0.0)
+
+    def purge_old_blanks(self) -> int:
+        """Löscht Leer-Ereignisse nach Ablauf der Aufnahme-Gnadenfrist."""
+        settings = self.db.get_settings()
+        if not settings.get("drop_blank_events"):
+            return 0
+        grace_seconds = (
+            int(settings.get("clip_seconds") or 8)
+            + int(settings.get("clip_preroll_seconds") or 0)
+            + 15
+            if settings.get("clip_enabled")
+            else 5
+        )
+        cutoff = (
+            datetime.now(timezone.utc) - timedelta(seconds=grace_seconds)
+        ).strftime("%Y-%m-%dT%H:%M:%SZ")
+        removed = 0
+        for event in self.db.blank_events_before(cutoff):
+            deleted = self.db.delete_event(int(event["id"]))
+            if deleted:
+                unlink_event_files(self.media_dir, deleted)
+                removed += 1
+        return removed
+
     def process_once(self) -> bool:
+        self.purge_old_blanks()
         if not self.ai.enabled or self.ai.status()["state"] != "ready":
             return False
         pending = self.db.pending_events(limit=1)
@@ -423,22 +459,59 @@ class AIWorker(threading.Thread):
         event = pending[0]
         settings = self.db.get_settings()
         snapshot_rel = event.get("snapshot") or ""
-        snapshot_path = media_file(self.media_dir, snapshot_rel)
+        candidates: list[tuple[str, Path]] = []
+        seen: set[str] = set()
+        for rel in event.get("frames") or []:
+            rel = str(rel or "")
+            if not rel or rel in seen:
+                continue
+            path = media_file(self.media_dir, rel)
+            if path is not None and path.exists():
+                candidates.append((rel, path))
+                seen.add(rel)
+        if not candidates and snapshot_rel:
+            path = media_file(self.media_dir, snapshot_rel)
+            if path is not None and path.exists():
+                candidates.append((snapshot_rel, path))
         try:
-            if snapshot_path is None or not snapshot_path.exists():
+            if not candidates:
                 raise AIError("Snapshot fehlt")
-            result = self.ai.analyze(str(snapshot_path), country=settings["country"])
+            best_result: dict | None = None
+            best_rel = ""
+            best_rank: tuple[int, float] | None = None
+            last_error: Exception | None = None
+            for rel, path in candidates[:5]:
+                try:
+                    result = self.ai.analyze(str(path), country=settings["country"])
+                except Exception as exc:  # noqa: BLE001 - nächstes Frame probieren
+                    last_error = exc
+                    log.warning(
+                        "KI-Analyse für Ereignis %s (Frame %s) fehlgeschlagen: %s",
+                        event["id"],
+                        rel,
+                        exc,
+                    )
+                    continue
+                rank = self._result_rank(result)
+                if best_rank is None or rank > best_rank:
+                    best_rank = rank
+                    best_result = result
+                    best_rel = rel
+            if best_result is None:
+                raise last_error or AIError("Keine analysierbare Aufnahme")
             self.db.update_event_ai(
                 event["id"],
-                category=result["category"],
-                species_en=result["species_en"],
-                species_de=result["species_de"],
-                scientific_name=result.get("scientific_name", ""),
-                confidence=result.get("confidence", 0.0),
-                alternatives=result.get("alternatives", []),
+                category=best_result["category"],
+                species_en=best_result["species_en"],
+                species_de=best_result["species_de"],
+                scientific_name=best_result.get("scientific_name", ""),
+                confidence=best_result.get("confidence", 0.0),
+                alternatives=best_result.get("alternatives", []),
                 ai_status="analyzed",
                 ai_error="",
             )
+            if best_rel and best_rel != snapshot_rel:
+                self.db.set_event_snapshot(int(event["id"]), best_rel)
         except Exception as exc:  # noqa: BLE001 - Ereignis als Fehler markieren
             log.warning("KI-Analyse für Ereignis %s fehlgeschlagen: %s", event["id"], exc)
             self.db.update_event_ai(
@@ -485,9 +558,47 @@ class RetentionWorker(threading.Thread):
 
     def cleanup_once(self) -> int:
         settings = self.db.get_settings()
-        return cleanup_old_events(
+        removed = cleanup_old_events(
             self.db, self.media_dir, int(settings["retention_days"])
         )
+        removed += cleanup_by_quota(
+            self.db, self.media_dir, int(settings.get("storage_quota_mb") or 0)
+        )
+        return removed
+
+
+def media_dir_size(media_dir: Path) -> int:
+    total = 0
+    try:
+        for path in Path(media_dir).rglob("*"):
+            if path.is_file():
+                try:
+                    total += path.stat().st_size
+                except OSError:
+                    pass
+    except OSError:
+        pass
+    return total
+
+
+def cleanup_by_quota(db: Database, media_dir: Path, quota_mb: int) -> int:
+    """Löscht die ältesten Ereignisse, bis das Medien-Limit eingehalten ist."""
+    quota_mb = int(quota_mb or 0)
+    if quota_mb <= 0:
+        return 0
+    limit_bytes = quota_mb * 1024 * 1024
+    size = media_dir_size(media_dir)
+    if size <= limit_bytes:
+        return 0
+    removed = 0
+    for event in db.oldest_events(limit=500):
+        if size <= limit_bytes:
+            break
+        deleted = db.delete_event(int(event["id"]))
+        if deleted:
+            size -= unlink_event_files(media_dir, deleted)
+            removed += 1
+    return removed
 
 
 def cleanup_old_events(db: Database, media_dir: Path, retention_days: int) -> int:

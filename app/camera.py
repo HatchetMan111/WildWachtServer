@@ -8,12 +8,13 @@ import subprocess
 import threading
 import time
 import uuid
+from collections import deque
 from datetime import datetime, timezone
 from pathlib import Path
 
 from .config import Settings
 from .db import Database, now_iso
-from .motion import motion_score
+from .motion import is_night_frame, motion_score
 
 log = logging.getLogger("wildwacht.camera")
 
@@ -119,6 +120,12 @@ class CameraWorker(threading.Thread):
         self._frame_counter = 0
         self._next_event_allowed = 0.0
         self._clip: dict | None = None
+        self._burst: dict | None = None
+        self._preroll: deque = deque()
+        self._preroll_last = 0.0
+        self._is_night = False
+        self._runtime_settings: dict | None = None
+        self._runtime_settings_at = 0.0
 
     # ── Status ─────────────────────────────────────────────────────────────
     def status(self) -> dict:
@@ -128,6 +135,7 @@ class CameraWorker(threading.Thread):
                 "last_frame_at": self._latest_at,
                 "last_error": self.last_error,
                 "fps": round(self._fps, 1),
+                "night": self._is_night,
             }
 
     def latest_jpeg(self) -> bytes | None:
@@ -159,6 +167,9 @@ class CameraWorker(threading.Thread):
                     continue
                 self.state = "online"
                 self._fps_since = time.monotonic()
+                self._prev_small = None
+                self._preroll.clear()
+                self._preroll_last = 0.0
                 while not self._stop_event.is_set():
                     ok, frame = cap.read()
                     if not ok or frame is None:
@@ -176,14 +187,47 @@ class CameraWorker(threading.Thread):
                         cap.release()
                     except Exception:
                         pass
+                self._finish_burst()
                 self._finish_clip()
                 if not self._stop_event.is_set():
                     self._stop_event.wait(3)
+        self._finish_burst()
         self._finish_clip()
 
-    def _process_frame(self, frame) -> None:
-        now = time.monotonic()
+    def _get_runtime_settings(self, now: float) -> dict:
+        """Globale DB-Einstellungen (max. alle 2 s neu lesen)."""
+        if (
+            self._runtime_settings is None
+            or now - self._runtime_settings_at >= 2.0
+            or now < self._runtime_settings_at
+        ):
+            try:
+                self._runtime_settings = self.manager.db.get_settings()
+            except Exception:  # noqa: BLE001
+                self._runtime_settings = {}
+            self._runtime_settings_at = now
+        return self._runtime_settings or {}
+
+    def _effective_profile(self) -> tuple[float, int]:
+        """Wirksame Empfindlichkeit/Cooldown je nach Tag/Nacht-Profil."""
+        if self._is_night and self.camera.get("night_sensitivity") is not None:
+            sensitivity = float(self.camera["night_sensitivity"])
+        else:
+            sensitivity = float(self.camera.get("motion_sensitivity") or 0.0015)
+        if (
+            self._is_night
+            and self.camera.get("night_cooldown_seconds") is not None
+        ):
+            cooldown = int(self.camera["night_cooldown_seconds"])
+        else:
+            cooldown = int(self.camera.get("cooldown_seconds") or 20)
+        return sensitivity, max(0, cooldown)
+
+    def _process_frame(self, frame, now: float | None = None) -> None:
+        if now is None:
+            now = time.monotonic()
         settings = self.manager.settings
+        db_settings = self._get_runtime_settings(now)
         preview = frame
         height, width = frame.shape[:2]
         if width > settings.preview_max_width:
@@ -212,24 +256,43 @@ class CameraWorker(threading.Thread):
                     self._latest_at = now_iso()
                 self._last_encode = now
 
+        # Pre-Roll-Puffer für Clips (letzte Sekunden vor Bewegungsauslösung)
+        clip_fps = max(1, int(settings.clip_fps))
+        preroll_seconds = int(db_settings.get("clip_preroll_seconds") or 0)
+        if preroll_seconds > 0:
+            maxlen = max(1, min(50, preroll_seconds * clip_fps))
+            if self._preroll.maxlen != maxlen:
+                self._preroll = deque(list(self._preroll)[-maxlen:], maxlen=maxlen)
+            if self._preroll_last == 0.0 or now - self._preroll_last >= 1.0 / clip_fps:
+                self._preroll.append(preview.copy())
+                self._preroll_last = now
+        else:
+            self._preroll.clear()
+
         # Bewegungsprüfung auf 160x120 Graustufen
         self._frame_counter += 1
         if self._frame_counter % max(1, settings.motion_check_interval) == 0:
             small = cv2.resize(preview, (160, 120), interpolation=cv2.INTER_AREA)
+            self._is_night = is_night_frame(small)
             gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
             gray = cv2.GaussianBlur(gray, (5, 5), 0)
             if self._prev_small is not None:
-                score = motion_score(self._prev_small, gray)
-                threshold = float(self.camera.get("motion_sensitivity") or 0.0015)
+                zones = self.camera.get("motion_zones") or []
+                score = motion_score(self._prev_small, gray, zones=zones)
+                threshold, cooldown = self._effective_profile()
                 if (
                     score >= threshold
                     and now >= self._next_event_allowed
                     and self._clip is None
+                    and self._burst is None
                 ):
                     self._trigger_event(preview, score, now)
-                    cooldown = int(self.camera.get("cooldown_seconds") or 20)
                     self._next_event_allowed = now + max(1, cooldown)
             self._prev_small = gray
+
+        # Burst-Frames (mehrere Bilder pro Ereignis)
+        if self._burst is not None:
+            self._advance_burst(preview, now)
 
         # Clip-Frames schreiben
         if self._clip is not None:
@@ -253,8 +316,14 @@ class CameraWorker(threading.Thread):
             log.warning("Snapshot konnte nicht gespeichert werden: %s", exc)
             snap_rel = ""
 
-        db_settings = self.manager.db.get_settings()
-        ai_status = "pending" if self.manager.ai_enabled else "disabled"
+        db_settings = self._get_runtime_settings(now)
+        burst_frames = min(5, max(1, int(db_settings.get("burst_frames") or 1)))
+        burst_interval = max(100, int(db_settings.get("burst_interval_ms") or 700)) / 1000.0
+        ai_status = (
+            "capturing"
+            if self.manager.ai_enabled and burst_frames > 1 and snap_rel
+            else ("pending" if self.manager.ai_enabled else "disabled")
+        )
         event = self.manager.db.create_event(
             camera_id=self.camera_id,
             camera_name=self.camera["name"],
@@ -262,13 +331,26 @@ class CameraWorker(threading.Thread):
             snapshot=snap_rel,
             motion_score=float(score),
             ai_status=ai_status,
+            frames=[snap_rel] if snap_rel else [],
         )
         log.info(
-            "Ereignis #%s (Kamera %s, Bewegung %.4f)",
+            "Ereignis #%s (Kamera %s, Bewegung %.4f, Nacht=%s)",
             event["id"],
             self.camera_id,
             score,
+            self._is_night,
         )
+
+        if burst_frames > 1 and snap_rel:
+            self._burst = {
+                "event_id": int(event["id"]),
+                "dir_rel": f"events/{self.camera_id}",
+                "stem": stem,
+                "index": 1,
+                "total": burst_frames,
+                "next_at": now + burst_interval,
+                "interval": burst_interval,
+            }
 
         if db_settings.get("clip_enabled") and shutil.which("ffmpeg"):
             clip_rel = f"events/{self.camera_id}/{stem}.mp4"
@@ -286,6 +368,37 @@ class CameraWorker(threading.Thread):
             except Exception as exc:  # noqa: BLE001 - Clip ist optional
                 log.warning("Clip konnte nicht gestartet werden: %s", exc)
                 self._clip = None
+
+    def _advance_burst(self, preview, now: float) -> None:
+        burst = self._burst
+        if burst is None or now < burst["next_at"]:
+            return
+        index = int(burst["index"]) + 1
+        total = int(burst["total"])
+        rel = f"{burst['dir_rel']}/{burst['stem']}-f{index}.jpg"
+        path = self.manager.media_dir / rel
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            ok, jpg = cv2.imencode(
+                ".jpg", preview, [int(cv2.IMWRITE_JPEG_QUALITY), 88]
+            )
+            if ok and path.write_bytes(jpg.tobytes()) > 0:
+                self.manager.db.add_event_frame(int(burst["event_id"]), rel)
+        except OSError as exc:
+            log.warning("Burst-Frame konnte nicht gespeichert werden: %s", exc)
+        burst["index"] = index
+        if index >= total:
+            self._finish_burst()
+        else:
+            burst["next_at"] = now + float(burst["interval"])
+
+    def _finish_burst(self) -> None:
+        burst = self._burst
+        self._burst = None
+        if not burst:
+            return
+        if self.manager.ai_enabled:
+            self.manager.db.update_event_status(int(burst["event_id"]), "pending")
 
     # ── Clip-Aufnahme via ffmpeg ───────────────────────────────────────────
     def _start_clip(
@@ -344,22 +457,25 @@ class CameraWorker(threading.Thread):
             "event_id": event_id,
             "size": (width, height),
             "fps": fps,
-            "next_frame": now,
+            "next_frame": now + 1.0 / fps,
             "end": now + max(1, seconds),
         }
-        self._write_clip_frame(preview, now)
+        # Pre-Roll aus dem Zwischenpuffer schreiben, danach das aktuelle Bild.
+        for frame in list(self._preroll):
+            if not self._write_clip_raw(frame):
+                break
+        if self._clip is not None:
+            self._write_clip_raw(preview)
+        self._preroll.clear()
 
-    def _write_clip_frame(self, preview, now: float) -> None:
+    def _write_clip_raw(self, preview) -> bool:
         clip = self._clip
         if clip is None:
-            return
+            return False
         proc = clip["proc"]
-        if clip["proc"].poll() is not None:
-            # ffmpeg ist gestorben
+        if proc.poll() is not None:
             self._finish_clip()
-            return
-        if now < clip["next_frame"]:
-            return
+            return False
         width, height = clip["size"]
         frame = preview
         if frame.shape[1] != width or frame.shape[0] != height:
@@ -367,8 +483,21 @@ class CameraWorker(threading.Thread):
         try:
             assert proc.stdin is not None
             proc.stdin.write(frame.tobytes())
+            return True
         except (BrokenPipeError, OSError):
             self._finish_clip()
+            return False
+
+    def _write_clip_frame(self, preview, now: float) -> None:
+        clip = self._clip
+        if clip is None:
+            return
+        if now < clip["next_frame"]:
+            return
+        if not self._write_clip_raw(preview):
+            return
+        clip = self._clip
+        if clip is None:
             return
         clip["next_frame"] = now + 1.0 / clip["fps"]
         if now >= clip["end"]:
@@ -460,7 +589,15 @@ class CameraManager:
 
     @staticmethod
     def _needs_restart(old: dict, new: dict) -> bool:
-        keys = ("name", "rtsp_url", "motion_sensitivity", "cooldown_seconds")
+        keys = (
+            "name",
+            "rtsp_url",
+            "motion_sensitivity",
+            "cooldown_seconds",
+            "night_sensitivity",
+            "night_cooldown_seconds",
+            "motion_zones",
+        )
         return any(old.get(key) != new.get(key) for key in keys)
 
     def _start_worker(self, camera: dict) -> None:

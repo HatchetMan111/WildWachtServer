@@ -149,7 +149,7 @@ def test_camera_worker_creates_event_on_motion(tmp_path):
     )
     settings.ensure_dirs()
     db = Database(settings.db_path)
-    db.set_settings({"clip_enabled": False})
+    db.set_settings({"clip_enabled": False, "burst_frames": 1})
     camera = db.create_camera(
         name="Garten",
         rtsp_url="rtsp://user:pass@192.168.1.50:554/stream1",

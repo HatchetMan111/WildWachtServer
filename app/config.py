@@ -53,6 +53,8 @@ class Settings:
     ai_enabled: bool = True
     ai_backend: str = "onnx"  # onnx (schnell) | speciesnet (PyTorch) | mock | none
     ai_model: str = ""  # optional: lokaler ONNX-Pfad/URL bzw. SpeciesNet-Modellname
+    auth_user: str = ""  # optionaler HTTP-Basic-Schutz (nur wenn beide gesetzt)
+    auth_password: str = ""
     country: str = "DEU"
     mock_species: str = "Red fox"
     mock_confidence: float = 0.92
@@ -110,6 +112,8 @@ def load_settings() -> Settings:
         ai_enabled=ai_enabled,
         ai_backend=backend,
         ai_model=os.environ.get("WILDWACHT_AI_MODEL", "").strip(),
+        auth_user=os.environ.get("WILDWACHT_AUTH_USER", "").strip(),
+        auth_password=os.environ.get("WILDWACHT_AUTH_PASSWORD", ""),
         country=os.environ.get("WILDWACHT_COUNTRY", "DEU").strip().upper() or "DEU",
         mock_species=os.environ.get("WILDWACHT_MOCK_SPECIES", "Red fox").strip()
         or "Red fox",

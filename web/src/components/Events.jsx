@@ -35,6 +35,43 @@ function buildParams(filters, offset, limit) {
 function EventDetail({ event, onClose, onChanged, onDeleted }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const [frameIndex, setFrameIndex] = useState(event.clip_url ? -1 : 0);
+  const [showCorrect, setShowCorrect] = useState(false);
+  const [options, setOptions] = useState([]);
+  const [optionsError, setOptionsError] = useState("");
+  const [correction, setCorrection] = useState({
+    category: event.category || "animal",
+    species_de: event.species_de || "",
+    species_en: event.species_en || "",
+    scientific_name: event.scientific_name || "",
+  });
+
+  useEffect(() => {
+    setFrameIndex(event.clip_url ? -1 : 0);
+    setShowCorrect(false);
+    setCorrection({
+      category: event.category || "animal",
+      species_de: event.species_de || "",
+      species_en: event.species_en || "",
+      scientific_name: event.scientific_name || "",
+    });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [event.id]);
+
+  useEffect(() => {
+    if (!showCorrect || options.length > 0) return;
+    let cancelled = false;
+    api("/api/species/options")
+      .then((data) => {
+        if (!cancelled) setOptions(data.items || []);
+      })
+      .catch((err) => {
+        if (!cancelled) setOptionsError(err.message || "Artenliste nicht verfügbar");
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [showCorrect, options.length]);
 
   async function patch(body) {
     setBusy(true);
@@ -42,11 +79,38 @@ function EventDetail({ event, onClose, onChanged, onDeleted }) {
     try {
       const updated = await api(`/api/events/${event.id}`, { method: "PATCH", body });
       onChanged(updated);
+      return updated;
     } catch (err) {
       setError(err.message || "Aktion fehlgeschlagen");
+      return null;
     } finally {
       setBusy(false);
     }
+  }
+
+  async function saveCorrection() {
+    if (!correction.species_de.trim() && correction.category === "animal") {
+      setError("Bitte eine Tierart eingeben oder auswählen.");
+      return;
+    }
+    const updated = await patch({
+      ...correction,
+      reviewed: true,
+      false_positive: false,
+      manual_override: true,
+    });
+    if (updated) setShowCorrect(false);
+  }
+
+  function applyOption(index) {
+    const opt = options[Number(index)];
+    if (!opt) return;
+    setCorrection({
+      category: opt.category || "animal",
+      species_de: opt.species_de || "",
+      species_en: opt.species_en || "",
+      scientific_name: opt.scientific_name || "",
+    });
   }
 
   async function remove() {
@@ -68,6 +132,10 @@ function EventDetail({ event, onClose, onChanged, onDeleted }) {
       (alt.species_en || "").toLowerCase() !== (event.species_en || "").toLowerCase() &&
       (alt.scientific_name || "") !== (event.scientific_name || "")
   );
+  const frames = event.frame_urls || [];
+  const showVideo = Boolean(event.clip_url) && frameIndex < 0;
+  const currentImageUrl =
+    frames[frameIndex >= 0 ? frameIndex : 0] || event.snapshot_url || null;
 
   return (
     <Modal
@@ -79,7 +147,7 @@ function EventDetail({ event, onClose, onChanged, onDeleted }) {
       {error ? <div className="banner banner-danger">{error}</div> : null}
       <div className="detail-grid">
         <div className="detail-media">
-          {event.clip_url ? (
+          {showVideo ? (
             <video
               key={event.clip_url}
               controls
@@ -91,14 +159,39 @@ function EventDetail({ event, onClose, onChanged, onDeleted }) {
             >
               <source src={event.clip_url} type="video/mp4" />
             </video>
-          ) : event.snapshot_url ? (
-            <img src={event.snapshot_url} alt={event.species_de || "Ereignis"} />
+          ) : currentImageUrl ? (
+            <img src={currentImageUrl} alt={event.species_de || "Ereignis"} />
           ) : (
             <div className="thumb-placeholder big">🦌</div>
           )}
+          {frames.length > 1 || event.clip_url ? (
+            <div className="frame-strip">
+              {event.clip_url ? (
+                <button
+                  type="button"
+                  className={`frame-thumb video-thumb ${showVideo ? "active" : ""}`}
+                  onClick={() => setFrameIndex(-1)}
+                >
+                  ▶ Clip
+                </button>
+              ) : null}
+              {frames.map((url, index) => (
+                <button
+                  type="button"
+                  key={url}
+                  className={`frame-thumb ${!showVideo && frameIndex === index ? "active" : ""}`}
+                  onClick={() => setFrameIndex(index)}
+                  aria-label={`Bild ${index + 1}`}
+                >
+                  <img src={url} alt={`Aufnahme ${index + 1}`} loading="lazy" />
+                  <span>{index + 1}</span>
+                </button>
+              ))}
+            </div>
+          ) : null}
           <div className="detail-links">
-            {event.snapshot_url ? (
-              <a href={event.snapshot_url} target="_blank" rel="noreferrer" className="btn ghost small">
+            {currentImageUrl ? (
+              <a href={currentImageUrl} target="_blank" rel="noreferrer" className="btn ghost small">
                 Snapshot öffnen
               </a>
             ) : null}
@@ -122,6 +215,7 @@ function EventDetail({ event, onClose, onChanged, onDeleted }) {
               <Badge tone={event.category === "animal" ? "ok" : event.category === "person" ? "warn" : "neutral"}>
                 {CATEGORY_LABELS[event.category] || event.category}
               </Badge>
+              {event.manual_override ? <Badge tone="neutral">Manuell</Badge> : null}
               {event.false_positive ? <Badge tone="danger">Fehlalarm</Badge> : null}
               {event.reviewed && !event.false_positive ? <Badge tone="ok">Geprüft</Badge> : null}
               {!event.reviewed && !event.false_positive ? <Badge tone="warn">Ungeprüft</Badge> : null}
@@ -146,6 +240,8 @@ function EventDetail({ event, onClose, onChanged, onDeleted }) {
             <dd>{formatPercent(event.motion_score)} der Bildfläche</dd>
             <dt>KI-Status</dt>
             <dd>{AI_STATUS_LABELS[event.ai_status] || event.ai_status}</dd>
+            <dt>Aufnahme</dt>
+            <dd>{frames.length > 1 ? `${frames.length} Burst-Bilder` : "1 Bild"}</dd>
             <dt>Clip</dt>
             <dd>{event.clip_url ? "vorhanden" : "keiner"}</dd>
           </dl>
@@ -161,6 +257,98 @@ function EventDetail({ event, onClose, onChanged, onDeleted }) {
               ))}
             </div>
           ) : null}
+
+          <div className="correction-box">
+            <button
+              className="btn ghost small"
+              onClick={() => setShowCorrect((value) => !value)}
+              disabled={busy}
+            >
+              {showCorrect ? "Korrektur schließen" : "✎ Art manuell korrigieren"}
+            </button>
+            {showCorrect ? (
+              <div className="correction-form">
+                {optionsError ? (
+                  <div className="banner banner-danger small-banner">{optionsError}</div>
+                ) : null}
+                <label className="field">
+                  <span>Häufige Arten</span>
+                  <select defaultValue="" onChange={(e) => applyOption(e.target.value)}>
+                    <option value="">– auswählen –</option>
+                    {options.map((opt, index) => (
+                      <option key={`${opt.species_de}-${opt.category}`} value={index}>
+                        {opt.species_de} ({CATEGORY_LABELS[opt.category] || opt.category})
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <div className="field-pair">
+                  <label className="field">
+                    <span>Anzeigename *</span>
+                    <input
+                      type="text"
+                      value={correction.species_de}
+                      onChange={(e) =>
+                        setCorrection((prev) => ({ ...prev, species_de: e.target.value }))
+                      }
+                    />
+                  </label>
+                  <label className="field">
+                    <span>Kategorie</span>
+                    <select
+                      value={correction.category}
+                      onChange={(e) =>
+                        setCorrection((prev) => ({ ...prev, category: e.target.value }))
+                      }
+                    >
+                      {Object.entries(CATEGORY_LABELS).map(([value, label]) => (
+                        <option key={value} value={value}>
+                          {label}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                </div>
+                <div className="field-pair">
+                  <label className="field">
+                    <span>Englischer Name</span>
+                    <input
+                      type="text"
+                      value={correction.species_en}
+                      onChange={(e) =>
+                        setCorrection((prev) => ({ ...prev, species_en: e.target.value }))
+                      }
+                    />
+                  </label>
+                  <label className="field">
+                    <span>Wissenschaftlicher Name</span>
+                    <input
+                      type="text"
+                      value={correction.scientific_name}
+                      onChange={(e) =>
+                        setCorrection((prev) => ({
+                          ...prev,
+                          scientific_name: e.target.value,
+                        }))
+                      }
+                    />
+                  </label>
+                </div>
+                <div className="action-row">
+                  <button className="btn primary small" onClick={saveCorrection} disabled={busy}>
+                    {busy ? "Speichere …" : "Korrektur übernehmen"}
+                  </button>
+                  <button
+                    className="btn ghost small"
+                    onClick={() => setShowCorrect(false)}
+                    disabled={busy}
+                  >
+                    Abbrechen
+                  </button>
+                </div>
+              </div>
+            ) : null}
+          </div>
 
           <div className="action-row">
             {event.false_positive ? (
@@ -420,9 +608,13 @@ export default function Events({ onNavigate }) {
                   )}
                   <div className="event-badges">
                     {event.false_positive ? <Badge tone="danger">Fehlalarm</Badge> : null}
+                    {event.manual_override ? <Badge tone="neutral">Manuell</Badge> : null}
                     {!event.reviewed && !event.false_positive ? <Badge tone="warn">Neu</Badge> : null}
                   </div>
                   {event.clip_url ? <span className="clip-chip">▶ Clip</span> : null}
+                  {(event.frame_urls || []).length > 1 ? (
+                    <span className="frame-chip">{event.frame_urls.length} Bilder</span>
+                  ) : null}
                 </div>
                 <div className="event-body">
                   <div className="event-title-row">

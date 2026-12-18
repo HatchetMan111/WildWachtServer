@@ -17,13 +17,26 @@ def media_file(media_dir: Path, relative: str) -> Path | None:
     return candidate
 
 
-def unlink_event_files(media_dir: Path, event: dict) -> None:
-    """Löscht Snapshot und Clip eines Ereignisses (best effort)."""
+def unlink_event_files(media_dir: Path, event: dict) -> int:
+    """Löscht Snapshot, Burst-Frames und Clip eines Ereignisses (best effort).
+
+    Liefert die Summe der freigegebenen Bytes zurück.
+    """
+    relatives: list[str] = []
     for key in ("snapshot", "clip"):
         rel = event.get(key) or ""
+        if rel:
+            relatives.append(rel)
+    for rel in event.get("frames") or []:
+        if rel:
+            relatives.append(str(rel))
+    freed = 0
+    for rel in dict.fromkeys(relatives):
         path = media_file(media_dir, rel)
         if path is not None:
             try:
+                freed += path.stat().st_size
                 path.unlink(missing_ok=True)
             except OSError:
                 pass
+    return freed

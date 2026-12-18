@@ -283,3 +283,37 @@ def species_label_for_event(
     if common.lower() in {"animal", "mammal", "bird"}:
         return (common, german_name(common, category))
     return (common, german_name(common, category))
+
+
+# Kuratierte Artenliste für die manuelle Korrektur in der UI.
+SPECIES_OPTIONS: list[dict[str, str]] = [
+    {"species_de": "Reh", "species_en": "european roe deer", "scientific_name": "Capreolus capreolus", "category": "animal"},
+    {"species_de": "Rothirsch", "species_en": "red deer", "scientific_name": "Cervus elaphus", "category": "animal"},
+    {"species_de": "Damhirsch", "species_en": "fallow deer", "scientific_name": "Dama dama", "category": "animal"},
+    {"species_de": "Wildschwein", "species_en": "wild boar", "scientific_name": "Sus scrofa", "category": "animal"},
+    {"species_de": "Feldhase", "species_en": "european hare", "scientific_name": "Lepus europaeus", "category": "animal"},
+    {"species_de": "Wildkaninchen", "species_en": "european rabbit", "scientific_name": "Oryctolagus cuniculus", "category": "animal"},
+    {"species_de": "Rotfuchs", "species_en": "red fox", "scientific_name": "Vulpes vulpes", "category": "animal"},
+    {"species_de": "Waschbär", "species_en": "northern raccoon", "scientific_name": "Procyon lotor", "category": "animal"},
+    {"species_de": "Dachs", "species_en": "eurasian badger", "scientific_name": "Meles meles", "category": "animal"},
+    {"species_de": "Steinmarder", "species_en": "beech marten", "scientific_name": "Martes foina", "category": "animal"},
+    {"species_de": "Baummarder", "species_en": "european pine marten", "scientific_name": "Martes martes", "category": "animal"},
+    {"species_de": "Iltis", "species_en": "western polecat", "scientific_name": "Mustela putorius", "category": "animal"},
+    {"species_de": "Hermelin", "species_en": "stoat", "scientific_name": "Mustela erminea", "category": "animal"},
+    {"species_de": "Mauswiesel", "species_en": "least weasel", "scientific_name": "Mustela nivalis", "category": "animal"},
+    {"species_de": "Marderhund", "species_en": "raccoon dog", "scientific_name": "Nyctereutes procyonoides", "category": "animal"},
+    {"species_de": "Fischotter", "species_en": "european otter", "scientific_name": "Lutra lutra", "category": "animal"},
+    {"species_de": "Luchs", "species_en": "eurasian lynx", "scientific_name": "Lynx lynx", "category": "animal"},
+    {"species_de": "Wolf", "species_en": "grey wolf", "scientific_name": "Canis lupus", "category": "animal"},
+    {"species_de": "Igel", "species_en": "western european hedgehog", "scientific_name": "Erinaceus europaeus", "category": "animal"},
+    {"species_de": "Eichhörnchen", "species_en": "eurasian red squirrel", "scientific_name": "Sciurus vulgaris", "category": "animal"},
+    {"species_de": "Nutria", "species_en": "coypu", "scientific_name": "Myocastor coypus", "category": "animal"},
+    {"species_de": "Bisamratte", "species_en": "muskrat", "scientific_name": "Ondatra zibethicus", "category": "animal"},
+    {"species_de": "Biber", "species_en": "eurasian beaver", "scientific_name": "Castor fiber", "category": "animal"},
+    {"species_de": "Wildkatze", "species_en": "eurasian wildcat", "scientific_name": "Felis silvestris", "category": "animal"},
+    {"species_de": "Hauskatze", "species_en": "domestic cat", "scientific_name": "Felis catus", "category": "animal"},
+    {"species_de": "Haushund", "species_en": "domestic dog", "scientific_name": "Canis lupus familiaris", "category": "animal"},
+    {"species_de": "Mensch", "species_en": "human", "scientific_name": "Homo sapiens", "category": "person"},
+    {"species_de": "Fahrzeug", "species_en": "vehicle", "scientific_name": "", "category": "vehicle"},
+    {"species_de": "Leer", "species_en": "", "scientific_name": "", "category": "blank"},
+]

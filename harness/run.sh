@@ -163,6 +163,8 @@ case "$cmd" in
               *WILDWACHT_PORT*) grep '^WILDWACHT_PORT=' "$STATE/$id.env" | cut -d= -f2- ;;
               *WILDWACHT_AI_ENABLED*) grep '^WILDWACHT_AI_ENABLED=' "$STATE/$id.env" | cut -d= -f2- ;;
               *WILDWACHT_COUNTRY*) grep '^WILDWACHT_COUNTRY=' "$STATE/$id.env" | cut -d= -f2- ;;
+              *WILDWACHT_AUTH_USER*) grep '^WILDWACHT_AUTH_USER=' "$STATE/$id.env" | cut -d= -f2- ;;
+              *WILDWACHT_AUTH_PASSWORD*) grep '^WILDWACHT_AUTH_PASSWORD=' "$STATE/$id.env" | cut -d= -f2- ;;
               *) cat "$STATE/$id.env" ;;
             esac
           fi
@@ -197,11 +199,15 @@ WILDWACHT_DATA_DIR=/var/lib/wildwacht
 WILDWACHT_AI_ENABLED=${AI_ENABLED:-1}
 WILDWACHT_AI_BACKEND=$([[ "${AI_ENABLED:-1}" == "1" ]] && echo onnx || echo none)
 WILDWACHT_COUNTRY=${COUNTRY:-DEU}
+WILDWACHT_AUTH_USER=${AUTH_USER:-}
+WILDWACHT_AUTH_PASSWORD=${AUTH_PASSWORD:-}
 ENV
           {
             echo "PORT=${PORT:-}"
             echo "AI_ENABLED=${AI_ENABLED:-}"
             echo "COUNTRY=${COUNTRY:-}"
+            echo "AUTH_USER=${AUTH_USER:-}"
+            echo "AUTH_PASSWORD=${AUTH_PASSWORD:-}"
             echo "UPSTREAM_TARBALL_URL=${UPSTREAM_TARBALL_URL:-}"
           } > "$STATE/$id.setup-env"
           if [[ ! -f "$STATE/service_inactive" ]]; then
@@ -712,6 +718,44 @@ assert_calls 1 "pct exec 204 -- env PORT=9100"
 assert_fcontains "$STATE/204.env" "WILDWACHT_PORT=9100"
 assert_fcontains "$STATE/204.env" "WILDWACHT_AI_ENABLED=0"
 assert_fcontains "$STATE/204.env" "WILDWACHT_AI_BACKEND=none"
+
+t "auth options activate basic auth"
+reset_state
+run --non-interactive --id 204 --auth-user admin --auth-password geheim123
+assert_exit 0
+assert_out "HTTP Basic aktiv (Benutzer: admin)"
+assert_fcontains "$STATE/pushed/setup-inner.sh" "WILDWACHT_AUTH_USER"
+assert_fcontains "$STATE/204.env" "WILDWACHT_AUTH_USER=admin"
+assert_fcontains "$STATE/204.env" "WILDWACHT_AUTH_PASSWORD=geheim123"
+assert_calls 1 "AUTH_USER=admin"
+assert_calls 1 "AUTH_PASSWORD=geheim123"
+
+t "auth option validation requires both values"
+reset_state
+run --non-interactive --id 204 --auth-user admin
+assert_nonzero
+assert_out "gemeinsam angeben"
+run --non-interactive --id 204 --auth-user "bad user" --auth-password geheim123
+assert_nonzero
+assert_out "Ungültiger Auth-Benutzer"
+run --non-interactive --id 204 --auth-user admin --auth-password "mit leer"
+assert_nonzero
+assert_out "Ungültiges Auth-Passwort"
+
+t "update preserves auth and --no-auth clears it"
+reset_state
+seed_installed 204 8786 1 DEU
+printf 'WILDWACHT_AUTH_USER=admin\nWILDWACHT_AUTH_PASSWORD=geheim123\n' >> "$STATE/204.env"
+run --update --id 204 --non-interactive
+assert_exit 0
+assert_out "HTTP Basic aktiv (Benutzer: admin)"
+assert_fcontains "$STATE/204.env" "WILDWACHT_AUTH_USER=admin"
+assert_fcontains "$STATE/204.env" "WILDWACHT_AUTH_PASSWORD=geheim123"
+run --update --id 204 --non-interactive --no-auth
+assert_exit 0
+assert_out "kein Login"
+assert_fcontains "$STATE/204.env" "WILDWACHT_AUTH_USER="
+assert_fcontains "$STATE/204.env" "WILDWACHT_AUTH_PASSWORD="
 
 t "status running"
 reset_state

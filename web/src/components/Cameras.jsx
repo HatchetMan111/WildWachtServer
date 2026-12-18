@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { api } from "../api.js";
 import { CAMERA_STATE_LABELS, formatRelative, maskRtspUrl } from "../format.js";
 import { EmptyState, ErrorBox, Modal, Spinner, StatusPill } from "./ui.jsx";
@@ -10,6 +10,10 @@ const EMPTY_FORM = {
   enabled: true,
   motion_sensitivity: 0.0015,
   cooldown_seconds: 20,
+  night_enabled: false,
+  night_sensitivity: 0.005,
+  night_cooldown_seconds: 30,
+  motion_zones: [],
 };
 
 const STATE_TONES = {
@@ -20,6 +24,210 @@ const STATE_TONES = {
   disabled: "neutral",
   inactive: "neutral",
 };
+
+function clamp01(value) {
+  return Math.max(0, Math.min(1, value));
+}
+
+function zoneFromPoints(start, end) {
+  const x = Math.min(start.x, end.x);
+  const y = Math.min(start.y, end.y);
+  const w = Math.abs(end.x - start.x);
+  const h = Math.abs(end.y - start.y);
+  return {
+    x: Math.round(clamp01(x) * 1000) / 1000,
+    y: Math.round(clamp01(y) * 1000) / 1000,
+    w: Math.round(clamp01(w) * 1000) / 1000,
+    h: Math.round(clamp01(h) * 1000) / 1000,
+  };
+}
+
+function ZonesModal({ camera, onClose, onSaved }) {
+  const [zones, setZones] = useState(
+    (camera.motion_zones || []).map((zone) => ({ ...zone }))
+  );
+  const [drag, setDrag] = useState(null);
+  const [imgLoaded, setImgLoaded] = useState(false);
+  const [aspect, setAspect] = useState(16 / 9);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState("");
+  const stageRef = useRef(null);
+  const online = camera.enabled && camera.status?.state === "online";
+
+  function pointFromEvent(event) {
+    const rect = stageRef.current.getBoundingClientRect();
+    return {
+      x: clamp01((event.clientX - rect.left) / rect.width),
+      y: clamp01((event.clientY - rect.top) / rect.height),
+    };
+  }
+
+  function onPointerDown(event) {
+    if (!imgLoaded || event.button > 0) return;
+    event.currentTarget.setPointerCapture?.(event.pointerId);
+    const point = pointFromEvent(event);
+    setDrag({ start: point, end: point });
+    event.preventDefault();
+  }
+
+  function onPointerMove(event) {
+    if (!drag) return;
+    event.preventDefault();
+    setDrag((prev) => (prev ? { ...prev, end: pointFromEvent(event) } : prev));
+  }
+
+  function onPointerUp(event) {
+    if (!drag) return;
+    const zone = zoneFromPoints(drag.start, drag.end);
+    setDrag(null);
+    if (zone.w >= 0.02 && zone.h >= 0.02) {
+      setZones((prev) => [...prev, zone].slice(0, 20));
+    }
+    event.preventDefault();
+  }
+
+  function removeZone(index) {
+    setZones((prev) => prev.filter((_, i) => i !== index));
+  }
+
+  async function save() {
+    setSaving(true);
+    setError("");
+    try {
+      const updated = await api(`/api/cameras/${camera.id}`, {
+        method: "PATCH",
+        body: { motion_zones: zones },
+      });
+      onSaved?.(updated);
+      onClose();
+    } catch (err) {
+      setError(err.message || "Zonen konnten nicht gespeichert werden");
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  const draft = drag ? zoneFromPoints(drag.start, drag.end) : null;
+
+  return (
+    <Modal
+      title="Bewegungszonen"
+      subtitle={`${camera.name} – nur Bewegungen innerhalb der markierten Bereiche lösen Ereignisse aus`}
+      onClose={onClose}
+      wide
+    >
+      {error ? <div className="banner banner-danger">{error}</div> : null}
+      <div className="zone-editor-grid">
+        <div>
+          <div
+            className="zone-stage"
+            ref={stageRef}
+            style={{ aspectRatio: String(aspect) }}
+            onPointerDown={onPointerDown}
+            onPointerMove={onPointerMove}
+            onPointerUp={onPointerUp}
+            onPointerCancel={() => setDrag(null)}
+          >
+            {online ? (
+              <img
+                key={camera.id}
+                src={`${camera.snapshot_url}?t=${Date.now()}`}
+                alt={`Livebild ${camera.name}`}
+                draggable={false}
+                onLoad={(e) => {
+                  setImgLoaded(true);
+                  const { naturalWidth, naturalHeight } = e.currentTarget;
+                  if (naturalWidth > 0 && naturalHeight > 0) {
+                    setAspect(naturalWidth / naturalHeight);
+                  }
+                }}
+                onError={() => setImgLoaded(false)}
+              />
+            ) : (
+              <div className="zone-offline">
+                📷 Kamera ist offline – bitte zuerst aktivieren und verbinden, dann Zonen
+                einzeichnen.
+              </div>
+            )}
+            {imgLoaded ? (
+              <div className="zone-overlay">
+                {zones.map((zone, index) => (
+                  <div
+                    key={`${zone.x}-${zone.y}-${index}`}
+                    className="zone-rect"
+                    style={{
+                      left: `${zone.x * 100}%`,
+                      top: `${zone.y * 100}%`,
+                      width: `${zone.w * 100}%`,
+                      height: `${zone.h * 100}%`,
+                    }}
+                  >
+                    <span className="zone-label">{index + 1}</span>
+                  </div>
+                ))}
+                {draft ? (
+                  <div
+                    className="zone-rect draft"
+                    style={{
+                      left: `${draft.x * 100}%`,
+                      top: `${draft.y * 100}%`,
+                      width: `${draft.w * 100}%`,
+                      height: `${draft.h * 100}%`,
+                    }}
+                  />
+                ) : null}
+              </div>
+            ) : null}
+          </div>
+          <p className="muted small zone-hint">
+            Mit gedrückter Maustaste (oder Finger) ein Rechteck aufziehen – z. B. den Boden
+            oder die Futterstelle. Alles außerhalb (z. B. Himmel, Straße, wackelnde Äste)
+            wird ignoriert. Ohne Zonen gilt die gesamte Bildfläche.
+          </p>
+        </div>
+        <div className="zone-side">
+          <div className="zone-side-head">
+            <strong>Zonen ({zones.length})</strong>
+          </div>
+          {zones.length === 0 ? (
+            <div className="muted small">
+              Keine Zonen markiert – es wird die gesamte Fläche überwacht.
+            </div>
+          ) : (
+            <ul className="zone-list">
+              {zones.map((zone, index) => (
+                <li key={`${zone.x}-${zone.y}-${index}`}>
+                  <span>
+                    <strong>Zone {index + 1}</strong>
+                    <span className="muted small">
+                      x {(zone.x * 100).toFixed(0)} %, y {(zone.y * 100).toFixed(0)} %,{" "}
+                      {(zone.w * 100).toFixed(0)} × {(zone.h * 100).toFixed(0)} %
+                    </span>
+                  </span>
+                  <button
+                    className="btn ghost small"
+                    onClick={() => removeZone(index)}
+                    aria-label={`Zone ${index + 1} entfernen`}
+                  >
+                    ✕
+                  </button>
+                </li>
+              ))}
+            </ul>
+          )}
+          <div className="button-row">
+            <button className="btn ghost" onClick={onClose} disabled={saving}>
+              Abbrechen
+            </button>
+            <button className="btn primary" onClick={save} disabled={saving}>
+              {saving ? "Speichere …" : "Zonen speichern"}
+            </button>
+          </div>
+        </div>
+      </div>
+    </Modal>
+  );
+}
 
 export default function Cameras({ onNavigate, onChanged }) {
   const [cameras, setCameras] = useState(null);
@@ -32,12 +240,18 @@ export default function Cameras({ onNavigate, onChanged }) {
   const [testing, setTesting] = useState(false);
   const [cardTests, setCardTests] = useState({});
   const [tick, setTick] = useState(0);
+  const [zoneCamera, setZoneCamera] = useState(null);
 
   const load = useCallback(async () => {
     try {
       const data = await api("/api/cameras");
       setCameras(data.items || []);
       setError("");
+      setZoneCamera((current) => {
+        if (!current) return current;
+        const updated = (data.items || []).find((cam) => cam.id === current.id);
+        return updated || current;
+      });
     } catch (err) {
       setError(err.message || "Kameras konnten nicht geladen werden");
     }
@@ -50,13 +264,18 @@ export default function Cameras({ onNavigate, onChanged }) {
   }, [load]);
 
   function openNew() {
-    setForm({ ...EMPTY_FORM });
+    setForm({ ...EMPTY_FORM, motion_zones: [] });
     setFormError("");
     setTestResult(null);
     setEditing("new");
   }
 
   function openEdit(camera) {
+    const nightEnabled =
+      camera.night_sensitivity !== null && camera.night_sensitivity !== undefined
+        ? true
+        : camera.night_cooldown_seconds !== null &&
+          camera.night_cooldown_seconds !== undefined;
     setForm({
       name: camera.name || "",
       location: camera.location || "",
@@ -64,6 +283,14 @@ export default function Cameras({ onNavigate, onChanged }) {
       enabled: Boolean(camera.enabled),
       motion_sensitivity: Number(camera.motion_sensitivity || 0.0015),
       cooldown_seconds: Number(camera.cooldown_seconds ?? 20),
+      night_enabled: nightEnabled,
+      night_sensitivity: Number(
+        camera.night_sensitivity ?? camera.motion_sensitivity ?? 0.0015
+      ),
+      night_cooldown_seconds: Number(
+        camera.night_cooldown_seconds ?? camera.cooldown_seconds ?? 20
+      ),
+      motion_zones: camera.motion_zones || [],
     });
     setFormError("");
     setTestResult(null);
@@ -119,6 +346,13 @@ export default function Cameras({ onNavigate, onChanged }) {
       enabled: Boolean(form.enabled),
       motion_sensitivity: Number(form.motion_sensitivity),
       cooldown_seconds: Math.max(0, Number(form.cooldown_seconds) || 0),
+      night_sensitivity: form.night_enabled
+        ? Number(form.night_sensitivity)
+        : null,
+      night_cooldown_seconds: form.night_enabled
+        ? Math.max(0, Number(form.night_cooldown_seconds) || 0)
+        : null,
+      motion_zones: form.motion_zones || [],
     };
     try {
       if (editing === "new") {
@@ -202,12 +436,13 @@ export default function Cameras({ onNavigate, onChanged }) {
           {items.map((camera) => {
             const state = camera.status?.state || "offline";
             const cardTest = cardTests[camera.id];
+            const zones = camera.motion_zones || [];
             return (
               <div className="camera-card" key={camera.id}>
                 <div className="camera-thumb">
                   {camera.enabled && state === "online" ? (
                     <img
-                      key={tick}
+                      key={`${camera.id}-${tick}`}
                       src={`${camera.snapshot_url}?t=${tick}`}
                       alt={`Kamera ${camera.name}`}
                       onError={(e) => {
@@ -230,6 +465,7 @@ export default function Cameras({ onNavigate, onChanged }) {
                     </div>
                     <span className="muted small">
                       {state === "online" ? `${camera.status?.fps ?? 0} fps` : ""}
+                      {state === "online" && camera.status?.night ? " · Nacht" : ""}
                     </span>
                   </div>
                   <code className="url-code" title={camera.rtsp_url}>
@@ -238,6 +474,16 @@ export default function Cameras({ onNavigate, onChanged }) {
                   <div className="camera-meta">
                     <span>Empfindlichkeit {(camera.motion_sensitivity * 100).toFixed(2)} %</span>
                     <span>Cooldown {camera.cooldown_seconds} s</span>
+                    {camera.night_sensitivity !== null &&
+                    camera.night_sensitivity !== undefined ? (
+                      <span>
+                        Nacht {(Number(camera.night_sensitivity) * 100).toFixed(2)} % ·{" "}
+                        {camera.night_cooldown_seconds ?? camera.cooldown_seconds} s
+                      </span>
+                    ) : null}
+                    <span>
+                      {zones.length > 0 ? `${zones.length} Bewegungszone${zones.length === 1 ? "" : "n"}` : "volle Fläche"}
+                    </span>
                     <span>Bild {formatRelative(camera.status?.last_frame_at)}</span>
                     {camera.status?.last_error ? (
                       <span className="danger-text">{camera.status.last_error}</span>
@@ -256,6 +502,9 @@ export default function Cameras({ onNavigate, onChanged }) {
                     <button className="btn ghost small" onClick={() => openEdit(camera)}>
                       Bearbeiten
                     </button>
+                    <button className="btn ghost small" onClick={() => setZoneCamera(camera)}>
+                      Zonen
+                    </button>
                     <button
                       className="btn ghost small"
                       onClick={() => testExisting(camera)}
@@ -263,7 +512,7 @@ export default function Cameras({ onNavigate, onChanged }) {
                     >
                       Testen
                     </button>
-                    <button className="btn ghost small" onClick={() => setTick((t) => t + 1)}>
+                    <button className="btn ghost small" onClick={() => setTick((tick + 1) % 100000)}>
                       Bild neu laden
                     </button>
                     <button className="btn danger small" onClick={() => removeCamera(camera)}>
@@ -322,8 +571,8 @@ export default function Cameras({ onNavigate, onChanged }) {
             </label>
             <div className="field full">
               <div className="field-head">
-                <span>Bewegungsempfindlichkeit</span>
-                <strong>{(Number(form.motion_sensitivity) * 100).toFixed(2)} % der Bildfläche</strong>
+                <span>Bewegungsempfindlichkeit (Tag)</span>
+                <strong>{(Number(form.motion_sensitivity) * 100).toFixed(2)} % der überwachten Fläche</strong>
               </div>
               <input
                 type="range"
@@ -338,6 +587,46 @@ export default function Cameras({ onNavigate, onChanged }) {
                 bei viel Wind/Blättern höher stellen.
               </small>
             </div>
+            <label className="check-line">
+              <input
+                type="checkbox"
+                checked={form.night_enabled}
+                onChange={(e) => updateField("night_enabled", e.target.checked)}
+              />
+              Eigenes Tag/Nacht-Profil (IR-/Nachtbilder automatisch erkennen)
+            </label>
+            {form.night_enabled ? (
+              <>
+                <label className="field">
+                  <span>Empfindlichkeit Nacht (%)</span>
+                  <input
+                    type="number"
+                    min="0.005"
+                    max="100"
+                    step="0.05"
+                    value={Math.round(Number(form.night_sensitivity) * 10000) / 100}
+                    onChange={(e) =>
+                      updateField("night_sensitivity", Number(e.target.value) / 100)
+                    }
+                  />
+                  <small className="muted">
+                    Anteil der überwachten Fläche; für Nachtrauschen oft höher als tagsüber.
+                  </small>
+                </label>
+                <label className="field">
+                  <span>Cooldown Nacht (Sekunden)</span>
+                  <input
+                    type="number"
+                    min="0"
+                    max="3600"
+                    value={form.night_cooldown_seconds}
+                    onChange={(e) =>
+                      updateField("night_cooldown_seconds", Number(e.target.value))
+                    }
+                  />
+                </label>
+              </>
+            ) : null}
             <label className="field">
               <span>Cooldown (Sekunden)</span>
               <input
@@ -357,6 +646,14 @@ export default function Cameras({ onNavigate, onChanged }) {
               />
               Kamera aktiv – Stream aufnehmen und Bewegungen erkennen
             </label>
+            <div className="field full">
+              <span className="muted small">
+                Bewegungszonen: {(form.motion_zones || []).length > 0
+                  ? `${form.motion_zones.length} Zone(n) aktiv`
+                  : "gesamte Bildfläche"}{" "}
+                – nach dem Speichern über die Karte „Zonen“ einzeichnen.
+              </span>
+            </div>
           </div>
 
           {testResult ? (
@@ -380,6 +677,17 @@ export default function Cameras({ onNavigate, onChanged }) {
             </button>
           </div>
         </Modal>
+      ) : null}
+
+      {zoneCamera ? (
+        <ZonesModal
+          camera={zoneCamera}
+          onClose={() => setZoneCamera(null)}
+          onSaved={() => {
+            load();
+            onChanged?.();
+          }}
+        />
       ) : null}
     </div>
   );

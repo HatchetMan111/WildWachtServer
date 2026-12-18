@@ -107,12 +107,11 @@ def test_settings_get_and_update(client):
     )
     assert response.status_code == 200
     updated = response.json()["settings"]
-    assert updated == {
-        "retention_days": 14,
-        "clip_enabled": False,
-        "clip_seconds": 5,
-        "country": "DEU",
-    }
+    assert updated["retention_days"] == 14
+    assert updated["clip_enabled"] is False
+    assert updated["clip_seconds"] == 5
+    assert updated["country"] == "DEU"
+    assert updated["burst_frames"] == 3
 
     assert client.put("/api/settings", json={"country": "DEUTSCHLAND"}).status_code == 422
     assert client.put("/api/settings", json={"retention_days": 0}).status_code == 422

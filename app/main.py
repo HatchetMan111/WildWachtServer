@@ -2,8 +2,11 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import csv
+import hmac
 import io
+import json
 import logging
 import os
 import shutil
@@ -23,8 +26,9 @@ from pydantic import BaseModel, Field, field_validator
 from .ai import AIWorker, AIService, RetentionWorker
 from .camera import CameraManager, test_rtsp
 from .config import APP_NAME, APP_VERSION, Settings, load_settings
-from .db import Database, now_iso
-from .species import CATEGORY_LABELS
+from .db import Database, NOTIFY_CATEGORIES_ALLOWED, now_iso
+from .notify import NotificationService, NotificationWorker
+from .species import CATEGORY_LABELS, SPECIES_OPTIONS
 from .storage import media_file, unlink_event_files
 
 log = logging.getLogger("wildwacht")
@@ -41,13 +45,23 @@ def _validate_rtsp_url(value: str) -> str:
     return value
 
 
+class MotionZone(BaseModel):
+    x: float = Field(ge=0.0, le=1.0)
+    y: float = Field(ge=0.0, le=1.0)
+    w: float = Field(gt=0.0, le=1.0)
+    h: float = Field(gt=0.0, le=1.0)
+
+
 class CameraCreate(BaseModel):
     name: str = Field(min_length=1, max_length=80)
     location: str = Field(default="", max_length=120)
     rtsp_url: str = Field(min_length=8, max_length=1000)
     enabled: bool = True
     motion_sensitivity: float = Field(default=0.0015, ge=0.00005, le=1.0)
+    night_sensitivity: float | None = Field(default=None, ge=0.00005, le=1.0)
     cooldown_seconds: int = Field(default=20, ge=0, le=3600)
+    night_cooldown_seconds: int | None = Field(default=None, ge=0, le=3600)
+    motion_zones: list[MotionZone] = Field(default_factory=list, max_length=20)
 
     @field_validator("name")
     @classmethod
@@ -69,7 +83,10 @@ class CameraUpdate(BaseModel):
     rtsp_url: str | None = Field(default=None, min_length=8, max_length=1000)
     enabled: bool | None = None
     motion_sensitivity: float | None = Field(default=None, ge=0.00005, le=1.0)
+    night_sensitivity: float | None = Field(default=None, ge=0.00005, le=1.0)
     cooldown_seconds: int | None = Field(default=None, ge=0, le=3600)
+    night_cooldown_seconds: int | None = Field(default=None, ge=0, le=3600)
+    motion_zones: list[MotionZone] | None = Field(default=None, max_length=20)
 
     @field_validator("name")
     @classmethod
@@ -99,6 +116,7 @@ class CameraTestRequest(BaseModel):
 class EventUpdate(BaseModel):
     reviewed: bool | None = None
     false_positive: bool | None = None
+    manual_override: bool | None = None
     category: Literal["animal", "person", "vehicle", "blank", "unknown"] | None = None
     species_de: str | None = Field(default=None, max_length=120)
     species_en: str | None = Field(default=None, max_length=120)
@@ -109,7 +127,30 @@ class SettingsUpdate(BaseModel):
     retention_days: int | None = Field(default=None, ge=1, le=3650)
     clip_enabled: bool | None = None
     clip_seconds: int | None = Field(default=None, ge=1, le=60)
+    clip_preroll_seconds: int | None = Field(default=None, ge=0, le=10)
+    burst_frames: int | None = Field(default=None, ge=1, le=5)
+    burst_interval_ms: int | None = Field(default=None, ge=100, le=5000)
+    drop_blank_events: bool | None = None
+    storage_quota_mb: int | None = Field(default=None, ge=0, le=10_000_000)
     country: str | None = Field(default=None, min_length=3, max_length=3)
+    notify_enabled: bool | None = None
+    notify_ntfy_server: str | None = Field(default=None, max_length=300)
+    notify_ntfy_topic: str | None = Field(default=None, max_length=120)
+    notify_ntfy_token: str | None = Field(default=None, max_length=500)
+    notify_public_url: str | None = Field(default=None, max_length=300)
+    notify_webhook_url: str | None = Field(default=None, max_length=500)
+    notify_webhook_secret: str | None = Field(default=None, max_length=200)
+    notify_mqtt_enabled: bool | None = None
+    notify_mqtt_host: str | None = Field(default=None, max_length=200)
+    notify_mqtt_port: int | None = Field(default=None, ge=1, le=65535)
+    notify_mqtt_username: str | None = Field(default=None, max_length=120)
+    notify_mqtt_password: str | None = Field(default=None, max_length=200)
+    notify_mqtt_prefix: str | None = Field(default=None, max_length=80)
+    notify_mqtt_discovery_prefix: str | None = Field(default=None, max_length=80)
+    notify_mqtt_discovery: bool | None = None
+    notify_categories: str | None = Field(default=None, max_length=100)
+    notify_species: str | None = Field(default=None, max_length=500)
+    notify_min_confidence: float | None = Field(default=None, ge=0.0, le=1.0)
 
     @field_validator("country")
     @classmethod
@@ -121,6 +162,32 @@ class SettingsUpdate(BaseModel):
             raise ValueError("Ländercode als ISO-3166-1-alpha-3 erwartet, z. B. DEU")
         return value
 
+    @field_validator("notify_ntfy_server", "notify_public_url", "notify_webhook_url")
+    @classmethod
+    def _optional_url(cls, value: str | None) -> str | None:
+        if value is None:
+            return value
+        value = value.strip()
+        if not value:
+            return ""
+        parsed = urlparse(value)
+        if parsed.scheme.lower() not in {"http", "https"} or not parsed.netloc:
+            raise ValueError("URL muss mit http:// oder https:// beginnen")
+        return value.rstrip("/") if not value.endswith("/") else value.rstrip("/")
+
+    @field_validator("notify_categories")
+    @classmethod
+    def _notify_categories(cls, value: str | None) -> str | None:
+        if value is None:
+            return value
+        parts = [p.strip().lower() for p in value.split(",") if p.strip()]
+        invalid = [p for p in parts if p not in NOTIFY_CATEGORIES_ALLOWED]
+        if invalid:
+            raise ValueError(f"Unbekannte Kategorien: {', '.join(invalid)}")
+        if not parts:
+            raise ValueError("Mindestens eine Kategorie auswählen")
+        return ",".join(dict.fromkeys(parts))
+
 
 # ── Serialisierung ───────────────────────────────────────────────────────────
 def serialize_event(event: dict) -> dict:
@@ -131,6 +198,10 @@ def serialize_event(event: dict) -> dict:
         f"/api/events/{event_id}/snapshot.jpg" if data.get("snapshot") else None
     )
     data["clip_url"] = f"/api/events/{event_id}/clip.mp4" if data.get("clip") else None
+    frames = data.get("frames") or []
+    data["frame_urls"] = [
+        f"/api/events/{event_id}/frame/{index}.jpg" for index, _ in enumerate(frames)
+    ]
     data.pop("alternatives_raw", None)
     return data
 
@@ -192,7 +263,9 @@ def _system_info(app: FastAPI) -> dict:
         "uptime_seconds": int(time.time() - getattr(app.state, "started_at", time.time())),
         "cameras_total": len(cameras),
         "ai": app.state.ai.status(),
+        "notifications": app.state.notifier.status(),
         "country": db.get_settings()["country"],
+        "auth_enabled": bool(settings.auth_user and settings.auth_password),
         "workers": bool(app.state.workers_enabled),
         "paths": {
             "static_dir": str(settings.static_dir),
@@ -234,6 +307,8 @@ def create_app(
         if workers_enabled
         else None
     )
+    notifier = NotificationService(db, manager if workers_enabled else None)
+    notify_worker = NotificationWorker(notifier) if workers_enabled else None
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -250,10 +325,14 @@ def create_app(
                     log.exception("Aufräumen beim Start fehlgeschlagen")
             if retention:
                 retention.start()
+            if notify_worker:
+                notify_worker.start()
         try:
             yield
         finally:
             if workers_enabled:
+                if notify_worker:
+                    notify_worker.stop()
                 if retention:
                     retention.stop()
                 if ai_worker:
@@ -263,6 +342,8 @@ def create_app(
                     ai_worker.join(timeout=3)
                 if retention:
                     retention.join(timeout=2)
+                if notify_worker:
+                    notify_worker.join(timeout=3)
 
     app = FastAPI(title=APP_NAME, version=APP_VERSION, lifespan=lifespan)
     app.add_middleware(
@@ -276,8 +357,31 @@ def create_app(
     app.state.ai = ai
     app.state.cameras = manager
     app.state.ai_worker = ai_worker
+    app.state.notifier = notifier
+    app.state.notify_worker = notify_worker
     app.state.workers_enabled = workers_enabled
     app.state.started_at = time.time()
+
+    # Optionaler HTTP-Basic-Schutz (nur aktiv, wenn Benutzer + Passwort gesetzt sind).
+    if settings.auth_user and settings.auth_password:
+        expected = base64.b64encode(
+            f"{settings.auth_user}:{settings.auth_password}".encode("utf-8")
+        ).decode("ascii")
+
+        @app.middleware("http")
+        async def basic_auth(request: Request, call_next):
+            if request.url.path in {"/health"}:
+                return await call_next(request)
+            auth = request.headers.get("authorization", "")
+            if auth.lower().startswith("basic "):
+                supplied = auth.split(" ", 1)[1].strip()
+                if hmac.compare_digest(supplied, expected):
+                    return await call_next(request)
+            return JSONResponse(
+                status_code=401,
+                content={"detail": "Authentifizierung erforderlich"},
+                headers={"WWW-Authenticate": 'Basic realm="WildWacht"'},
+            )
 
     # ── Health & Übersicht ────────────────────────────────────────────────
     @app.get("/health")
@@ -308,6 +412,7 @@ def create_app(
             "top_species": db.top_species(6),
             "daily": db.daily_counts(week, 7),
             "ai": ai.status(),
+            "auth_enabled": bool(settings.auth_user and settings.auth_password),
             "cameras": cameras,
         }
 
@@ -511,6 +616,9 @@ def create_app(
         updates = payload.model_dump(exclude_unset=True)
         if updates.get("false_positive") is True and "reviewed" not in updates:
             updates["reviewed"] = True
+        manual_keys = {"category", "species_de", "species_en", "scientific_name"}
+        if manual_keys.intersection(updates) and "manual_override" not in updates:
+            updates["manual_override"] = True
         event = db.update_event_review(event_id, updates)
         if not event:
             raise HTTPException(status_code=404, detail="Ereignis nicht gefunden")
@@ -544,6 +652,19 @@ def create_app(
             raise HTTPException(status_code=404, detail="Clip nicht gefunden")
         return FileResponse(path, media_type="video/mp4")
 
+    @app.get("/api/events/{event_id}/frame/{index}.jpg")
+    def event_frame(event_id: int, index: int) -> FileResponse:
+        event = db.get_event(event_id)
+        if not event:
+            raise HTTPException(status_code=404, detail="Ereignis nicht gefunden")
+        frames = event.get("frames") or []
+        if index < 0 or index >= len(frames):
+            raise HTTPException(status_code=404, detail="Frame nicht gefunden")
+        path = media_file(settings.media_dir, str(frames[index]))
+        if path is None or not path.exists():
+            raise HTTPException(status_code=404, detail="Frame nicht gefunden")
+        return FileResponse(path, media_type="image/jpeg")
+
     # ── Arten ─────────────────────────────────────────────────────────────
     @app.get("/api/species")
     def list_species() -> dict:
@@ -558,6 +679,40 @@ def create_app(
             "species_total": len(animals),
             "events_total": sum(int(i["count"]) for i in items),
         }
+
+    @app.get("/api/species/options")
+    def species_options() -> dict:
+        known: dict[tuple[str, str], dict] = {}
+        for option in SPECIES_OPTIONS:
+            key = (option["species_de"], option["category"])
+            known[key] = dict(option)
+        for item in db.species_summary():
+            key = (item["species_de"], item["category"])
+            if key not in known:
+                known[key] = {
+                    "species_de": item["species_de"],
+                    "species_en": item.get("species_en") or "",
+                    "scientific_name": item.get("scientific_name") or "",
+                    "category": item.get("category") or "animal",
+                }
+        items = sorted(
+            known.values(),
+            key=lambda x: (x["category"] != "animal", x["species_de"].lower()),
+        )
+        return {"items": items}
+
+    @app.get("/api/species/detail")
+    def species_detail(name: str = Query(min_length=1, max_length=120), category: str | None = None) -> dict:
+        detail = db.species_detail(name, category)
+        if not detail:
+            raise HTTPException(status_code=404, detail="Art nicht gefunden")
+        detail["category_label"] = CATEGORY_LABELS.get(
+            detail.get("category", ""), detail.get("category", "")
+        )
+        detail["events"] = [serialize_event(e) for e in detail.get("events", [])]
+        if detail.get("best_event"):
+            detail["best_event"] = serialize_event(detail["best_event"])
+        return detail
 
     # ── Einstellungen & System ────────────────────────────────────────────
     @app.get("/api/settings")
@@ -588,6 +743,38 @@ def create_app(
         info["pending"] = len(db.pending_events(limit=1000))
         return info
 
+    # ── Benachrichtigungen ────────────────────────────────────────────────
+    @app.get("/api/notify/status")
+    def notify_status() -> dict:
+        return notifier.status()
+
+    @app.post("/api/notify/test")
+    def notify_test(payload: dict[str, Any] | None = None) -> dict:
+        merged = dict(db.get_settings())
+        if isinstance(payload, dict):
+            for key, value in payload.items():
+                if key.startswith("notify_") and key in merged:
+                    if isinstance(value, bool):
+                        merged[key] = value
+                    else:
+                        merged[key] = str(value)
+            if "notify_min_confidence" in payload:
+                try:
+                    merged["notify_min_confidence"] = float(
+                        payload["notify_min_confidence"]
+                    )
+                except (TypeError, ValueError):
+                    pass
+            if "notify_mqtt_port" in payload:
+                try:
+                    merged["notify_mqtt_port"] = int(payload["notify_mqtt_port"])
+                except (TypeError, ValueError):
+                    pass
+            if "notify_mqtt_discovery" in payload:
+                merged["notify_mqtt_discovery"] = bool(payload["notify_mqtt_discovery"])
+        results = notifier.test_channels(merged)
+        return {"results": results, "ok": any(r.get("ok") for r in results)}
+
     # ── Frontend ausliefern ───────────────────────────────────────────────
     static_dir: Path = settings.static_dir
     assets_dir = static_dir / "assets"
@@ -600,6 +787,41 @@ def create_app(
         if fav.exists():
             return FileResponse(fav, media_type="image/svg+xml")
         raise HTTPException(status_code=404, detail="Favicon nicht gefunden")
+
+    @app.get("/favicon.ico")
+    def favicon_ico():
+        ico = static_dir / "favicon.ico"
+        if ico.exists():
+            return FileResponse(ico, media_type="image/x-icon")
+        raise HTTPException(status_code=404, detail="Favicon nicht gefunden")
+
+    @app.get("/manifest.webmanifest")
+    def manifest():
+        path = static_dir / "manifest.webmanifest"
+        if path.exists():
+            return FileResponse(path, media_type="application/manifest+json")
+        raise HTTPException(status_code=404, detail="Manifest nicht gefunden")
+
+    @app.get("/sw.js")
+    def service_worker():
+        path = static_dir / "sw.js"
+        if path.exists():
+            return FileResponse(
+                path,
+                media_type="application/javascript",
+                headers={"Cache-Control": "no-cache", "Service-Worker-Allowed": "/"},
+            )
+        raise HTTPException(status_code=404, detail="Service Worker nicht gefunden")
+
+    @app.get("/icons/{filename}")
+    def pwa_icon(filename: str):
+        if "/" in filename or ".." in filename:
+            raise HTTPException(status_code=404, detail="Icon nicht gefunden")
+        path = static_dir / "icons" / filename
+        if path.exists() and path.is_file():
+            media = "image/png" if filename.endswith(".png") else "image/svg+xml"
+            return FileResponse(path, media_type=media)
+        raise HTTPException(status_code=404, detail="Icon nicht gefunden")
 
     @app.get("/{full_path:path}")
     def frontend(full_path: str):

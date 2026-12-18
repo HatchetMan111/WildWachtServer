@@ -25,25 +25,25 @@ const TABS = [
     id: "events",
     label: "Ereignisse",
     icon: "≣",
-    hint: "Bewegungsereignisse, Fotos, Clips und Artbestimmung",
+    hint: "Bewegungsereignisse, Burst-Bilder, Clips, Artbestimmung und Korrekturen",
   },
   {
     id: "species",
     label: "Arten",
     icon: "◈",
-    hint: "Erkannte Tierarten mit Häufigkeit und letztem Besuch",
+    hint: "Erkannte Tierarten mit Steckbrief, Galerie und letztem Besuch",
   },
   {
     id: "cameras",
     label: "Kameras",
     icon: "▤",
-    hint: "RTSP-Streams einpflegen, testen und verwalten",
+    hint: "RTSP-Streams, Bewegungszonen und Tag/Nacht-Profile verwalten",
   },
   {
     id: "settings",
     label: "Einstellungen",
     icon: "⚙",
-    hint: "Aufbewahrung, Clips, KI-Status und System",
+    hint: "Aufbewahrung, Aufnahme, Benachrichtigungen, KI und System",
   },
 ];
 
@@ -92,6 +92,7 @@ export default function App() {
   const aiState = ai?.state || "idle";
   const camerasTotal = overview?.cameras_total ?? 0;
   const camerasOnline = overview?.cameras_online ?? 0;
+  const authEnabled = Boolean(overview?.auth_enabled);
 
   return (
     <div className="app-shell">
@@ -127,7 +128,9 @@ export default function App() {
             <span className={`dot ${camerasOnline > 0 ? "ok" : camerasTotal ? "warn" : ""}`} />
             Kameras: {camerasOnline} / {camerasTotal} online
           </div>
-          <div className="sidebar-note">Nur LAN/VPN · kein Login</div>
+          <div className="sidebar-note">
+            {authEnabled ? "Passwortschutz aktiv (HTTP Basic)" : "Nur LAN/VPN · kein Login"}
+          </div>
         </div>
       </aside>
 

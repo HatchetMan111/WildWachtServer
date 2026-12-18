@@ -42,6 +42,9 @@ AI_ENABLED="${AI_ENABLED:-1}"
 AI_SET="false"
 COUNTRY="${COUNTRY:-DEU}"
 COUNTRY_SET="false"
+AUTH_USER="${AUTH_USER:-}"
+AUTH_PASSWORD="${AUTH_PASSWORD:-}"
+AUTH_SET="false"
 UPSTREAM_OWNER="HatchetMan111"
 UPSTREAM_REPO="WildWachtServer"
 UPSTREAM_BRANCH="main"
@@ -183,9 +186,12 @@ App:
                        Ereignisse werden dann ohne Artbestimmung aufgezeichnet
   --ai                 KI installieren (Default)
   --country CODE       ISO-3166-1-alpha-3 für KI-Geofencing (Default: ${COUNTRY}, z. B. DEU)
+  --auth-user USER     Optionaler HTTP-Basic-Schutz für die Web-UI aktivieren
+  --auth-password PW   Passwort dazu (beide Optionen gemeinsam angeben)
+  --no-auth            HTTP-Basic-Schutz deaktivieren (bei --update)
 
 Umgebungsvariablen: CTID CPU RAM DISK SWAP UNPRIV BRIDGE STATIC_IP GATEWAY
-                    STORAGE CT_PASSWORD PORT AI_ENABLED COUNTRY
+                    STORAGE CT_PASSWORD PORT AI_ENABLED COUNTRY AUTH_USER AUTH_PASSWORD
 EOF
 }
 
@@ -228,6 +234,9 @@ parse_args() {
       --password)        need_val "$1" "$#"; CT_PASSWORD="$2"; shift 2 ;;
       --port)            need_val "$1" "$#"; APP_PORT="$2"; PORT_SET="true"; shift 2 ;;
       --country)         need_val "$1" "$#"; COUNTRY="$2"; COUNTRY_SET="true"; shift 2 ;;
+      --auth-user)       need_val "$1" "$#"; AUTH_USER="$2"; AUTH_SET="true"; shift 2 ;;
+      --auth-password)   need_val "$1" "$#"; AUTH_PASSWORD="$2"; AUTH_SET="true"; shift 2 ;;
+      --no-auth)         AUTH_USER=""; AUTH_PASSWORD=""; AUTH_SET="true"; shift ;;
       --no-ai)           AI_ENABLED="0"; AI_SET="true"; shift ;;
       --ai)              AI_ENABLED="1"; AI_SET="true"; shift ;;
       --privileged)      CT_UNPRIV="0"; shift ;;
@@ -268,6 +277,17 @@ validate_args() {
     die "Ungültiger Ländercode '$COUNTRY' (ISO-3166-1-alpha-3 erwartet, z. B. DEU)."
   fi
   COUNTRY="${COUNTRY^^}"
+  if [[ -n "$AUTH_USER" || -n "$AUTH_PASSWORD" ]]; then
+    if [[ -z "$AUTH_USER" || -z "$AUTH_PASSWORD" ]]; then
+      die "Bitte --auth-user und --auth-password gemeinsam angeben (oder --no-auth)."
+    fi
+    if ! [[ "$AUTH_USER" =~ ^[A-Za-z0-9._-]{1,64}$ ]]; then
+      die "Ungültiger Auth-Benutzer '$AUTH_USER' (a–z, A–Z, 0–9, . _ -; max. 64 Zeichen)."
+    fi
+    if (( ${#AUTH_PASSWORD} < 4 || ${#AUTH_PASSWORD} > 200 )) || [[ "$AUTH_PASSWORD" =~ [[:space:]\"\'] ]]; then
+      die "Ungültiges Auth-Passwort (4–200 Zeichen, keine Leerzeichen/Anführungszeichen)."
+    fi
+  fi
   if ! [[ "$CT_HOSTNAME" =~ ^[a-z0-9]([a-z0-9-]*[a-z0-9])?$ ]]; then
     die "Ungültiger Hostname '$CT_HOSTNAME' (nur a–z, 0–9 und -; max. 63 Zeichen)."
   fi
@@ -662,6 +682,8 @@ die()  { err "$1"; exit 1; }
 : "${HOST_DNS:=1.1.1.1}"
 : "${AI_ENABLED:=1}"
 : "${COUNTRY:=DEU}"
+: "${AUTH_USER:=}"
+: "${AUTH_PASSWORD:=}"
 AI_ENABLED="${AI_ENABLED,,}"
 echo ">>> Pakete installieren (python3, venv, ffmpeg, curl, Build-Tools – ohne Recommends) ..."
 apt-get update -qq
@@ -776,6 +798,8 @@ WILDWACHT_AI_BACKEND=$([[ "$AI_ENABLED" == "1" ]] && echo "onnx" || echo "none")
 WILDWACHT_COUNTRY=${COUNTRY}
 WILDWACHT_CLIP_ENABLED=true
 WILDWACHT_ONNX_THREADS=2
+WILDWACHT_AUTH_USER=${AUTH_USER}
+WILDWACHT_AUTH_PASSWORD=${AUTH_PASSWORD}
 HOME=/var/lib/wildwacht
 XDG_CACHE_HOME=/var/lib/wildwacht/.cache
 PYTHONUNBUFFERED=1
@@ -828,6 +852,7 @@ run_inner_setup() {
   pct push "$ct_id" "$TMP_DIR/setup-inner.sh" /root/setup-inner.sh
   pct exec "$ct_id" -- env PORT="$APP_PORT" HOST_DNS="$host_dns" \
       AI_ENABLED="$AI_ENABLED" COUNTRY="$COUNTRY" \
+      AUTH_USER="$AUTH_USER" AUTH_PASSWORD="$AUTH_PASSWORD" \
       UPSTREAM_TARBALL_URL="$UPSTREAM_TARBALL_URL" \
       bash -c 'set -o pipefail; bash /root/setup-inner.sh 2>&1 | tee /var/log/wildwacht-setup.log'
 }
@@ -914,6 +939,8 @@ print_summary() {
   py_ver=$(printf '%s\n' "$versions" | sed -n 's/^PYTHON_VERSION=//p' | head -n1)
   onnx_ver=$(printf '%s\n' "$versions" | sed -n 's/^ONNXRUNTIME_VERSION=//p' | head -n1)
   ai_ver=$(printf '%s\n' "$versions" | sed -n 's/^AI_ENABLED=//p' | head -n1)
+  local auth_user=""
+  auth_user=$(get_ct_env "$CT_ID" WILDWACHT_AUTH_USER || true)
 
   echo ""
   echo -e "  ${GN}${BOLD}════════════════════════════════════════════════════════════${CL}"
@@ -928,6 +955,11 @@ print_summary() {
   else
     echo -e "  ${GN}  🧠 KI:            deaktiviert (--no-ai) – Ereignisse ohne Artbestimmung${CL}"
   fi
+  if [[ -n "$auth_user" ]]; then
+    echo -e "  ${GN}  🔐 Zugriff:       HTTP Basic aktiv (Benutzer: ${auth_user})${CL}"
+  else
+    echo -e "  ${GN}  🔐 Zugriff:       kein Login (nur LAN/VPN)${CL}"
+  fi
   echo -e "  ${GN}  🐍 Python:        ${py_ver:-?} · Node-Build im CT${CL}"
   echo -e "  ${GN}  📊 Ressourcen:    ${CT_CORES} vCPU, ${CT_MEMORY} MB RAM, ${CT_ROOTFS} GB Disk (${storage_info})${CL}"
   echo -e "  ${GN}  📁 App:           ${INSTALL_DIR}${CL}"
@@ -936,7 +968,11 @@ print_summary() {
   echo -e "  ${GN}${BOLD}════════════════════════════════════════════════════════════${CL}"
   echo ""
   echo -e "  ${CY}Nächste Schritte:${CL}"
-  echo "  1. Web-UI öffnen: http://${ct_ip}:${APP_PORT} (nur LAN/VPN – kein Login!)"
+  if [[ -n "$auth_user" ]]; then
+    echo "  1. Web-UI öffnen: http://${ct_ip}:${APP_PORT} (HTTP-Basic-Login: Benutzer ${auth_user})"
+  else
+    echo "  1. Web-UI öffnen: http://${ct_ip}:${APP_PORT} (nur LAN/VPN – kein Login!)"
+  fi
   echo "  2. Tab „Kameras“ → RTSP-Stream einpflegen (z. B. rtsp://benutzer:passwort@IP:554/pfad),"
   echo "     Verbindung testen und speichern."
   echo "  3. Tab „Live“ und „Ereignisse“ prüfen – Bewegung löst Aufnahme + KI-Analyse aus."
@@ -1035,6 +1071,15 @@ do_update() {
     local detected_country=""
     detected_country=$(get_ct_env "$CT_ID" WILDWACHT_COUNTRY)
     if [[ "$detected_country" =~ ^[A-Za-z]{3}$ ]]; then COUNTRY="$detected_country"; fi
+  fi
+  if [[ "$AUTH_SET" != "true" ]]; then
+    local detected_auth_user="" detected_auth_password=""
+    detected_auth_user=$(get_ct_env "$CT_ID" WILDWACHT_AUTH_USER)
+    detected_auth_password=$(get_ct_env "$CT_ID" WILDWACHT_AUTH_PASSWORD)
+    if [[ -n "$detected_auth_user" && -n "$detected_auth_password" ]]; then
+      AUTH_USER="$detected_auth_user"
+      AUTH_PASSWORD="$detected_auth_password"
+    fi
   fi
   validate_args
 
@@ -1148,6 +1193,13 @@ do_status() {
     info "Version:    Python ${py_ver:-?} · ONNX Runtime ${onnx_ver:-?} · KI ${ai_ver:-?}"
   else
     warn "Version:    nicht ermittelbar (App installiert?)"
+  fi
+  local status_auth_user=""
+  status_auth_user=$(get_ct_env "$ct_id" WILDWACHT_AUTH_USER || true)
+  if [[ -n "$status_auth_user" ]]; then
+    info "Zugriff:    HTTP Basic aktiv (Benutzer: ${status_auth_user})"
+  else
+    info "Zugriff:    kein Login (LAN/VPN)"
   fi
 
   local ip="" code=""

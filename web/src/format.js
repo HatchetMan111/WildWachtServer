@@ -78,6 +78,7 @@ export const AI_STATE_LABELS = {
 };
 
 export const AI_STATUS_LABELS = {
+  capturing: "Aufnahme läuft …",
   pending: "KI läuft …",
   analyzed: "Analysiert",
   error: "KI-Fehler",
