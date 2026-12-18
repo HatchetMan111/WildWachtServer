@@ -790,9 +790,12 @@ def create_app(
 
     @app.get("/favicon.ico")
     def favicon_ico():
-        ico = static_dir / "favicon.ico"
-        if ico.exists():
-            return FileResponse(ico, media_type="image/x-icon")
+        for candidate, media_type in (
+            (static_dir / "favicon.ico", "image/x-icon"),
+            (static_dir / "icons" / "icon-192.png", "image/png"),
+        ):
+            if candidate.exists():
+                return FileResponse(candidate, media_type=media_type)
         raise HTTPException(status_code=404, detail="Favicon nicht gefunden")
 
     @app.get("/manifest.webmanifest")

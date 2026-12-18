@@ -385,6 +385,26 @@ class MqttPublisher:
             except Exception:  # noqa: BLE001
                 pass
             raise NotificationError(self.last_error) from exc
+        # Kurz auf das CONNACK warten – sonst schlägt ein sofortiger Publish
+        # (z. B. beim Testen der Kanäle) je nach Timing fehl.
+        connected = False
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            try:
+                if client.is_connected():
+                    connected = True
+                    break
+            except Exception:  # noqa: BLE001
+                connected = True
+                break
+            time.sleep(0.02)
+        if not connected:
+            self.last_error = "MQTT-Verbindung nicht bestätigt"
+            try:
+                client.loop_stop()
+            except Exception:  # noqa: BLE001
+                pass
+            raise NotificationError(self.last_error)
         self._client = client
         self._config_key = key
         self.last_error = ""

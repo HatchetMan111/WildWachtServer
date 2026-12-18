@@ -582,6 +582,30 @@ def test_mqtt_home_assistant_discovery_and_event_publish(tmp_path):
     assert status["mqtt"] is True and status["mqtt_connected"] is True
 
 
+def test_mqtt_configure_waits_for_connack(tmp_path):
+    class _SlowConnackPaho(_FakePaho):
+        def __init__(self, settings):
+            super().__init__(settings)
+            self.polls = 0
+
+        def is_connected(self):
+            self.polls += 1
+            return self.connected and self.polls >= 3
+
+    publisher = MqttPublisher(client_factory=_SlowConnackPaho)
+    db = Database(tmp_path / "db.sqlite3")
+    settings = {
+        **db.get_settings(),
+        "notify_mqtt_enabled": True,
+        "notify_mqtt_host": "mqtt.example",
+        "notify_mqtt_port": 1883,
+    }
+    assert publisher.configure(settings) is True
+    assert publisher._client is not None
+    assert publisher._client.polls >= 3
+    assert publisher.is_connected() is True
+
+
 def test_notification_worker_stop_join(tmp_path):
     db = Database(tmp_path / "db.sqlite3")
     service = NotificationService(db, mqtt_publisher=MqttPublisher(client_factory=_FakePaho))
