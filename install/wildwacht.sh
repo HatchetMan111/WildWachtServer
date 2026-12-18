@@ -28,7 +28,7 @@
 set -Eeuo pipefail
 
 # ── Defaults / Metadaten ────────────────────────────────────────────────────
-INSTALLER_VERSION="1.0.0"
+INSTALLER_VERSION="1.1.0"
 APP_NAME="WildWacht"
 APP_SLUG="wildwacht"
 CT_HOSTNAME_DEFAULT="wildwacht"

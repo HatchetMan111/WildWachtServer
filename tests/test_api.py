@@ -52,7 +52,7 @@ def test_health(client):
     data = response.json()
     assert data["status"] == "ok"
     assert data["app"] == "WildWacht"
-    assert data["version"] == "1.0.0"
+    assert data["version"] == "1.1.0"
 
 
 def test_camera_crud_and_validation(client):
@@ -329,7 +329,7 @@ def test_system_and_ai_endpoints(client):
     assert response.status_code == 200
     system = response.json()
     assert system["app"] == "WildWacht"
-    assert system["version"] == "1.0.0"
+    assert system["version"] == "1.1.0"
     assert system["workers"] is False
 
     response = client.get("/api/ai/status")

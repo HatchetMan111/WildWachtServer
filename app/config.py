@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 APP_NAME = "WildWacht"
-APP_VERSION = "1.0.0"
+APP_VERSION = "1.1.0"
 ONE_LINER_RAW = (
     "https://raw.githubusercontent.com/HatchetMan111/WildWachtServer/main/install/wildwacht.sh"
 )

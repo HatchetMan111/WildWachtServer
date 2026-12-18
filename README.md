@@ -5,6 +5,14 @@ ohne Frigate, ohne NVR-Pflicht. WildWacht nimmt Kamerastreams direkt entgegen,
 erkennt Bewegungen, speichert Snapshots (optional kurze H.264-Clips), bestimmt
 Tierarten per KI und zeigt alles in einer **Web-UI mit sechs Reitern**.
 
+Zusätzlich zu Bewegungserkennung, Clips und KI bringt WildWacht mit:
+**Bewegungszonen** und **Tag/Nacht-Profile** pro Kamera, **Burst-Aufnahmen mit
+Best-Frame-Auswahl**, **Clip-Pre-Roll**, automatisches Löschen von
+„Leer“-Ereignissen und **Speicherkontingent**, **Benachrichtigungen per ntfy,
+Webhook und MQTT/Home-Assistant-Discovery**, **manuelle Art-Korrektur** mit
+**Arten-Steckbrief/Galerie**, **PWA-Installation** (Manifest, Icons,
+Service-Worker) sowie optionalen **HTTP-Basic-Schutz**.
+
 **KI-Grundlage:** [SpeciesNet](https://github.com/google/cameratrapai) v4.0.3b
 (Whole-Image-Artenklassifikator, Apache-2.0, 65 Mio. Kamerafallen-Bilder,
 2.498 Taxa) – als **ONNX-Modell mit ONNX Runtime** eingebunden, inklusive
@@ -45,6 +53,16 @@ Ohne KI (spart RAM und Disk, zeichnet Ereignisse nur ohne Artbestimmung auf):
 ```bash
 bash -c "$(wget -qLO - https://raw.githubusercontent.com/HatchetMan111/WildWachtServer/main/install/wildwacht.sh)" --no-ai
 ```
+
+Optionaler Passwortschutz (HTTP Basic) für die Web-UI:
+
+```bash
+bash -c "$(wget -qLO - https://raw.githubusercontent.com/HatchetMan111/WildWachtServer/main/install/wildwacht.sh)" \
+  --auth-user admin --auth-password 'SicheresPasswort'
+```
+
+Später entfernen: gleicher Befehl mit `--update --id <CTID> --no-auth`.
+`/health` bleibt für Healthchecks immer ohne Login erreichbar.
 
 **Was das Script tut:**
 
@@ -109,21 +127,25 @@ bash -c "$(wget -qLO - .../install/wildwacht.sh)" --id 250 --port 8786 --no-ai -
 | `--port PORT` | 8786 | Web-UI/API-Port (≥ 1024) |
 | `--no-ai` / `--ai` | KI an | ONNX Runtime nicht installieren / installieren |
 | `--country CODE` | `DEU` | ISO-3166-1-alpha-3 für SpeciesNet-Geofencing |
-| `--update` | – | Code + Frontend neu bauen, **Daten bleiben** |
+| `--auth-user NAME` | – | HTTP-Basic-Benutzer für die Web-UI (nur mit Passwort) |
+| `--auth-password PW` | – | HTTP-Basic-Passwort (4–200 Zeichen, ohne Leerzeichen/Anführungszeichen) |
+| `--no-auth` | – | Basic-Schutz entfernen (bei `--update`) |
+| `--update` | – | Code + Frontend neu bauen, **Daten bleiben** (Auth-Optionen bleiben erhalten, sofern nicht überschrieben) |
 | `--uninstall` | – | CT stoppen + löschen (**Daten gehen verloren**) |
 | `--status` | – | CT-/Service-/Version-/HTTP-Status |
 | `--non-interactive`, `--yes` | – | keine Rückfragen (Defaults + Env-Vars) |
 | `--debug` | – | vollständiges `bash -x`-Trace |
 
 Umgebungsvariablen: `CTID CPU RAM DISK SWAP UNPRIV BRIDGE STATIC_IP GATEWAY
-STORAGE CT_PASSWORD PORT AI_ENABLED COUNTRY HOSTNAME_CT`.
+STORAGE CT_PASSWORD PORT AI_ENABLED COUNTRY HOSTNAME_CT AUTH_USER AUTH_PASSWORD`.
 
 ## Was im Container läuft
 
 | Komponente | Aufgabe | Ports |
 |---|---|---|
-| **WildWacht** (FastAPI + SQLite + React-UI) | RTSP-Capture (OpenCV), Bewegungsmelder, Snapshots, optionale H.264-Clips (`ffmpeg`), KI-Worker, REST-API, Web-UI | 8786 (nur LAN/VPN!) |
+| **WildWacht** (FastAPI + SQLite + React-UI) | RTSP-Capture (OpenCV), Bewegungsmelder mit Zonen + Tag/Nacht-Profil, Burst/Best-Frame, Snapshots, H.264-Clips mit Pre-Roll (`ffmpeg`), KI-Worker, Benachrichtigungs-Worker (ntfy/Webhook/MQTT), REST-API, PWA-Web-UI | 8786 (nur LAN/VPN!) |
 | **SpeciesNet ONNX** (ONNX Runtime im venv, User `wildwacht`) | Whole-Image-Artenklassifikator v4.0.3b, Geofencing nach Ländercode | ausgehend (erster Modell-Download von HuggingFace) |
+| **MQTT-Client** (`paho-mqtt`, optional) | Event-/State-Publish + Home-Assistant-Discovery, nur wenn in der UI aktiviert | ausgehend zu Broker (Port 1883 o. ä.) |
 
 Dateien im Container:
 
@@ -131,7 +153,8 @@ Dateien im Container:
 - Daten: `/var/lib/wildwacht` (SQLite `wildwacht.sqlite3`, `media/events/…`,
   ONNX-Modell unter `models/`)
 - Runtime-Env: `/opt/wildwacht/.env.runtime` (Modus `640`, enthält Port,
-  KI-/Länder-Einstellungen; Kamera-Zugangsdaten stehen in der SQLite-DB)
+  KI-/Länder-Einstellungen sowie ggf. `WILDWACHT_AUTH_USER`/`_PASSWORD`;
+  Kamera-Zugangsdaten und Benachrichtigungs-Einstellungen stehen in der SQLite-DB)
 - Unit: `/etc/systemd/system/wildwacht.service`
 
 ### Web-UI – Reiter
@@ -142,28 +165,90 @@ Dateien im Container:
 - **Live:** Kacheln aller Kameras mit Livebild (MJPEG, ~5 Bilder/s),
   Status/FPS/letztes Bild, Großansicht.
 - **Ereignisse:** Filter nach Kamera, Kategorie, Art, Zeitraum, „nur ungeprüft"
-  und Suche; Galerie mit Snapshot/Clip; Detailansicht mit KI-Kandidaten,
-  Konfidenz, **Bestätigen**, **Fehlalarm**, **Löschen**; CSV-Export.
+  und Suche; Galerie mit Snapshot/Clip und Hinweis auf Burst-Bilder;
+  Detailansicht mit **Burst-Filmstreifen** (alle Frames + Clip durchschaltbar),
+  KI-Kandidaten, Konfidenz, **Art manuell korrigieren** (häufige Arten als
+  Auswahl oder Freitext, Kategorie, englischer/wissenschaftlicher Name),
+  **Bestätigen**, **Fehlalarm**, **Löschen**; CSV-Export.
 - **Arten:** erkannte Arten mit Häufigkeit, Kategorie, erstem/letztem Besuch;
-  Filter Tiere/Menschen/Fahrzeuge.
+  Filter Tiere/Menschen/Fahrzeuge; Klick öffnet **Steckbrief mit Galerie**
+  (Häufigkeit, Ø-Konfidenz, Erst-/Letztbeobachtung, bester Snapshot, alle
+  Ereignisse der Art).
 - **Kameras:** RTSP-Streams anlegen/bearbeiten/löschen, Verbindung testen,
-  Bewegungsempfindlichkeit (Anteil der Bildfläche), Cooldown, aktiv/inaktiv.
-- **Einstellungen:** Aufbewahrungstage, Clip an/aus + Länge, Ländercode für
-  Geofencing, KI-Status (inkl. „Modell erneut laden" bei Fehlern), System- und
-  Speicherstatus.
+  Bewegungsempfindlichkeit, Cooldown, **Tag/Nacht-Profil** (eigene Empfindlichkeit
+  + Cooldown für Nacht/IR, automatisch über Bildhelligkeit/Farbigkeit erkannt),
+  **Bewegungszonen-Editor** (Rechtecke direkt auf dem Livebild aufziehen),
+  aktiv/inaktiv.
+- **Einstellungen:** Aufbewahrungstage, Clip an/aus + Länge + **Pre-Roll**,
+  **Burst-Frames/Intervall**, **„Leer“-Ereignisse automatisch löschen**,
+  **Speicherkontingent (MB)**, Ländercode, **Benachrichtigungen** (ntfy-URL/
+  Topic/Token, Webhook-URL/Secret, MQTT-Broker inkl. Zugangsdaten, Präfixe,
+  HA-Discovery, Filter nach Kategorien/Arten/Mindestkonfidenz, öffentliche
+  Basis-URL, Status und **Testnachricht**), KI-Status (inkl. „Modell erneut
+  laden“), System- und Speicherstatus.
+
+### Features im Detail
+
+- **Bewegungszonen:** normierte Rechtecke pro Kamera (`motion_zones`); die
+  Bewegungsstärke wird relativ zur Zonenfläche berechnet. Ohne Zonen gilt die
+  ganze Bildfläche. Bis zu 20 Zonen pro Kamera.
+- **Tag/Nacht-Profil:** `is_night_frame` erkennt dunkle/farblose IR-Bilder;
+  nachts gelten optional `night_sensitivity` und `night_cooldown_seconds`
+  (z. B. weniger empfindlich + längerer Cooldown gegen Nachtrauschen).
+- **Burst & Best-Frame:** 1–5 Frames im Abstand `burst_interval_ms`; die KI
+  klassifiziert bis zu 5 Frames, bewertet Tier > Mensch/Fahrzeug > unbekannt >
+  Leer und setzt den besten Frame als Snapshot (`frames`, `frame_urls`).
+- **Clip-Pre-Roll:** Ringpuffer der Vorschau-Frames (`clip_preroll_seconds`,
+  0–10 s) wird vor dem auslösenden Frame an ffmpeg geschrieben.
+- **Leer-Autolöschung & Kontingent:** `drop_blank_events` löscht „Leer“-Events
+  nach einer Schonfrist (Clip + Pre-Roll + 15 s, sonst 5 s);
+  `storage_quota_mb` löscht bei Überschreitung die ältesten Ereignisse inkl.
+  Dateien.
+- **Benachrichtigungen:** `NotificationWorker` prüft neue Ereignisse im
+  Sekundentakt, filtert nach `notify_categories`, `notify_species`
+  (Kommateilstrings) und `notify_min_confidence`. Kanäle:
+  - **ntfy:** JSON-POST an `{server}` mit `topic`, `title`, `message`,
+    `priority`; optional Bearer-Token.
+  - **Webhook:** JSON `{app, version, event, title, message}` mit Header
+    `X-WildWacht-Secret`.
+  - **MQTT/Home Assistant:** Event (nicht retained) auf `{prefix}/event`,
+    Zustand (retained) auf `{prefix}/state`, Availability + LWT auf
+    `{prefix}/availability`, sechs Discovery-Sensoren unter
+    `{discovery_prefix}/sensor/wildwacht/{id}/config` (letzte Art, letztes
+    Ereignis, Konfidenz, Ereignisse heute/gesamt, Kameras online).
+  - `/api/notify/test` schickt eine Testnachricht mit den übergebenen
+    Einstellungen (überschreibt die gespeicherten nur für den Test).
+- **Art-Korrektur:** `PATCH /api/events/{id}` mit `species_de`/`species_en`/
+  `scientific_name`/`category` setzt automatisch `manual_override`; die UI
+  bietet 29 häufige Arten (Reh, Rothirsch, Damhirsch, Wildschwein, Feldhase,
+  Wildkaninchen, Rotfuchs, Waschbär, Dachs, Stein-/Baummarder, Iltis, Hermelin,
+  Mauswiesel, Marderhund, Fischotter, Luchs, Wolf, Igel, Eichhörnchen, Nutria,
+  Bisamratte, Biber, Wildkatze, Hauskatze, Haushund, Mensch, Fahrzeug, Leer).
+- **PWA:** Manifest (`/manifest.webmanifest`), Service-Worker (`/sw.js`,
+  registriert nur in sicheren Kontexten), Icons (`/icons/*`) und
+  `/favicon.ico`; auf Smartphones zum Homescreen hinzufügbar (HTTPS nötig).
+- **HTTP Basic (optional):** `WILDWACHT_AUTH_USER`/`WILDWACHT_AUTH_PASSWORD`
+  aktivieren eine Middleware für alle Routen außer `/health`; die UI zeigt
+  „Passwortschutz aktiv“ in der Seitenleiste.
 
 ### API (Auszug)
 
-- `GET /health` – Healthcheck (`200`, JSON mit App-Version/KI-Status)
+- `GET /health` – Healthcheck (`200`, JSON mit App-Version/KI-Status, immer ohne Login)
 - `GET /api/overview`, `GET /api/species`, `GET /api/system`, `GET /api/ai/status`
-- `GET/POST /api/cameras`, `PATCH/DELETE /api/cameras/{id}`,
+- `GET /api/species/options`, `GET /api/species/detail?name=…&category=…`
+- `GET/POST /api/cameras`, `PATCH/DELETE /api/cameras/{id}` (inkl.
+  `night_sensitivity`, `night_cooldown_seconds`, `motion_zones`),
   `POST /api/cameras/test`, `POST /api/cameras/{id}/test`
 - `GET /api/cameras/{id}/snapshot.jpg`, `GET /api/cameras/{id}/stream.mjpg`
 - `GET /api/events` (Filter: `camera_id`, `category`, `species`, `reviewed`,
   `false_positive`, `q`, `since`, `until`, `limit`, `offset`),
   `GET/PATCH/DELETE /api/events/{id}`, `GET /api/events/export.csv`,
-  `GET /api/events/{id}/snapshot.jpg`, `GET /api/events/{id}/clip.mp4`
+  `GET /api/events/{id}/snapshot.jpg`, `GET /api/events/{id}/clip.mp4`,
+  `GET /api/events/{id}/frame/{index}.jpg`
 - `GET/PUT /api/settings`, `POST /api/ai/retry`
+- `GET /api/notify/status`, `POST /api/notify/test`
+- PWA/Assets: `GET /manifest.webmanifest`, `GET /sw.js`, `GET /icons/{file}`,
+  `GET /favicon.ico`, `GET /favicon.svg`
 
 ## KI & deutsche Arten
 
@@ -212,12 +297,17 @@ bash -c "$(wget -qLO - https://raw.githubusercontent.com/HatchetMan111/WildWacht
 
 ## Sicherheit & Betrieb
 
-- **Kein Login in der UI** (bewusst, nur LAN/VPN betreiben – niemals direkt ins
-  Internet exponieren). Die UI kann Kameras anlegen und RTSP-Zugangsdaten
-  anzeigen/bearbeiten.
-- RTSP-URLs mit Zugangsdaten werden in `/var/lib/wildwacht/wildwacht.sqlite3`
-  gespeichert (Dateirechte durch `wildwacht`-User begrenzt). In der UI werden
-  Passwörter in der Kameraliste maskiert.
+- **Standardmäßig kein Login** (bewusst, nur LAN/VPN betreiben – niemals direkt
+  ins Internet exponieren). Optional lässt sich per Installer ein
+  **HTTP-Basic-Schutz** setzen (`--auth-user` + `--auth-password`; `/health`
+  bleibt frei); die UI kann Kameras anlegen und RTSP-Zugangsdaten
+  anzeigen/bearbeiten. HTTP Basic schützt nur bei HTTPS/vertrauenswürdigem
+  Netz ausreichend – für Exposition zusätzlich Reverse-Proxy mit TLS setzen.
+- RTSP-URLs mit Zugangsdaten sowie ggf. ntfy-/Webhook-/MQTT-Geheimnisse werden
+  in `/var/lib/wildwacht/wildwacht.sqlite3` gespeichert (Dateirechte durch
+  `wildwacht`-User begrenzt). In der UI werden Passwörter in der Kameraliste
+  maskiert; API-Antworten maskieren keine Secrets – UI/API nur im LAN/VPN
+  erreichbar halten.
 - App läuft als eigener Systemuser `wildwacht`, nicht als root; systemd-Unit
   mit `NoNewPrivileges`, `ProtectSystem=full`, `ProtectHome`, `ReadWritePaths`.
 - Vorher **Backup/Snapshot** der bestehenden CTs/VMs bzw. PVE-Konfiguration
@@ -226,6 +316,10 @@ bash -c "$(wget -qLO - https://raw.githubusercontent.com/HatchetMan111/WildWacht
   können (Port 554/8554 o. ä.); ggf. Firewall-Regeln auf dem Host prüfen.
 - ffmpeg-Clips sind optional; ohne `ffmpeg` (oder bei Fehlern) bleiben
   Snapshots erhalten.
+- Benachrichtigungen senden nur nach außen, wenn in der UI konfiguriert und
+  aktiviert; der MQTT-Client verbindet sich nur bei `notify_mqtt_enabled`.
+  `POST /api/notify/test` prüft die Kanäle mit den Formularwerten, ohne sie
+  dauerhaft zu speichern.
 
 ## Bekannte Stolpersteine (LXC)
 
@@ -236,7 +330,7 @@ bash -c "$(wget -qLO - https://raw.githubusercontent.com/HatchetMan111/WildWacht
 | Disk | ONNX Runtime (~20 MB) + Modell (~215 MB); Default 16 GB reicht komfortabel. Medien wachsen mit Aufbewahrung. |
 | DNS | Installer prüft DNS im CT und setzt bei Bedarf einen Fallback in `/etc/resolv.conf` (wie Community-Scripts). |
 | RTSP-URL | Zugangsdaten mit Sonderzeichen URL-encoden (`@`, `:`, `/`); Substream nutzen. `POST /api/cameras/test` prüft die Verbindung. |
-| Kein Login | UI nur im LAN/VPN betreiben; keine Portfreigabe nach außen. |
+| Kein Login | Standardmäßig offen – UI nur im LAN/VPN betreiben; optional HTTP Basic via `--auth-user`/`--auth-password` (für Exposition zusätzlich TLS-Proxy). Beschreibung der HTTP-Basic-Absicherung: `curl -u admin:PW http://IP:8786/api/overview`. |
 
 ## Entwicklung & Tests
 
@@ -244,7 +338,7 @@ bash -c "$(wget -qLO - https://raw.githubusercontent.com/HatchetMan111/WildWacht
 # Backend-Tests (lokal; ggf. PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 bei alten Plugins)
 PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python3 -m pytest -q
 
-# Installer-Syntax + Shellcheck + Mock-Harness (179 Checks)
+# Installer-Syntax + Shellcheck + Mock-Harness (200 Checks)
 bash -n install/wildwacht.sh
 shellcheck -S warning install/wildwacht.sh
 bash harness/run.sh
@@ -253,41 +347,75 @@ bash harness/run.sh
 cd web && npm ci && npm run build
 ```
 
-Teststatus (17.12.2026):
+Teststatus (18.12.2026):
 
-- **pytest:** 62/62 grün (Bewegung, Arten-Mapping/Parsing, KI-Worker inkl.
-  Stop/Join-Regression, ONNX-Backend/Geofencing, Retention,
-  Kamera-Motion-Trigger, API-CRUD/Filter/CSV, Settings, Static-Fallback)
-- **Mock-Harness:** 179/179 Checks grün (Installer-Optionen, Install-Happy-Path,
-  Storage-/Template-Wahl, KI/`--no-ai`, Update, Status, Uninstall, DNS-Fallback,
-  Autostart, Fehlerkette)
+- **pytest:** 84/84 grün (Bewegung inkl. Zonen + Tag/Nacht-Heuristik,
+  Burst/Best-Frame, Clip-Pre-Roll, Leer-Autolöschung, Speicherkontingent,
+  Benachrichtigungen inkl. ntfy/Webhook/MQTT/HA-Discovery, Filter, CONNACK-Wait,
+  Art-Korrektur/Steckbrief, PWA/Static, Auth-Middleware, KI-Worker inkl.
+  Stop/Join-Regression, ONNX-Backend/Geofencing, Retention, Kamera-Trigger,
+  API-CRUD/Filter/CSV, Settings)
+- **Mock-Harness:** 200/200 Checks grün (Installer-Optionen inkl. Auth
+  `--auth-user/--auth-password/--no-auth`, Install-Happy-Path,
+  Storage-/Template-Wahl, KI/`--no-ai`, Update inkl. Auth-Erhalt, Status,
+  Uninstall, DNS-Fallback, Autostart, Fehlerkette)
 - **Frontend:** Vite-Build erfolgreich; Browser-Smoke-Test (Playwright,
-  Chromium) über alle sechs Reiter inkl. Ereignis-Modal, Kamera-Test und
-  Mobilansicht ohne Konsolen-/Seitenfehler.
-- **Echter Proxmox-Lauf (Proxmox VE 9.1.1, Host mit Intel Celeron J4105):**
-  - Frischer One-Liner-Lauf (CT 112, 2 vCPU, 4096 MB, 16 GB `local-lvm`,
-    Default `onboot=1`): Installation ✅, Frontend-Build im CT ✅,
-    ONNX-Runtime 1.32.0 statt Torch installiert (nur **2,6 GB** belegt),
-    Modell-Download von HuggingFace (~215 MB, 214 MB Datei) und Laden ✅.
+  Chromium) über alle sechs Reiter inkl. Ereignis-Modal mit Burst-Filmstreifen
+  und Art-Korrektur, Arten-Steckbrief/Galerie, Bewegungszonen-Editor
+  (Rechteck auf Livebild aufziehen + speichern), Benachrichtigungs-Panel mit
+  Testnachricht – ohne Konsolen-/Seitenfehler.
+- **Echter Proxmox-Lauf (Proxmox VE 9.1.1, Host mit Intel Celeron J4105,
+  CT 112 `wildwacht` @ 10.120.1.59:8786):**
+  - Frischer One-Liner-Lauf (2 vCPU, 4096 MB, 16 GB `local-lvm`, `onboot=1`):
+    Installation ✅, Frontend-Build im CT ✅, ONNX Runtime 1.32.0 statt Torch
+    installiert (nur **2,6 GB** belegt), Modell-Download von HuggingFace
+    (~215 MB) und Laden ✅.
   - Echte RTSP-Kamera (Sonoff B1P mit thingino, `rtsp://…@192.168.178.34:554/ch0`):
-    Verbindungstest ✅ (1920×1080), Livebild online ~25–36 fps, Snapshot
-    (1280×720) und MJPEG-Stream ✅, Ereignis mit H264-Clip ✅.
-  - KI-Klassifikation: Testereignis mit Reh-Foto → **Reh** (57 %,
-    *Capreolus capreolus*) nach wenigen Sekunden; Nachtaufnahmen der B1P
-    korrekt als **Leer** (86–99 %) bzw. niedrig-konfident eingeordnet.
-    Reale Inferenzzeit auf dem Celeron J4105: **ca. 3–4 s** pro Ereignis
-    (ONNX-Backend; das PyTorch/MegaDetector-Backend brauchte hier >10 min
-    und ist deshalb nicht mehr Standard).
-  - Update (`--update --id 112 --non-interactive`) ✅, Status (`--status`)
-    ✅, Uninstall (`--uninstall --id 112 --yes`) ✅, Reboot-Test
-    (`pct reboot 112`, gleiche Boot-ID-Prüfung, `/health` nach 2 s, Dienst
-    `active`/`enabled`, KI `ready` aus Cache, Ereignisse erhalten) ✅.
-  - Browser-E2E gegen die laufende Instanz: alle sechs Reiter, Ereignis-Modal
-    („Reh“), Kamera-Verbindungstest und Livebild ohne Konsolenfehler ✅.
+    Verbindungstest ✅ (1920×1080), Livebild ~18–33 fps, Snapshot und
+    MJPEG-Stream ✅.
+  - **Update 17.12.2026 → 18.12.2026** per veröffentlichtem One-Liner
+    (`--update --id 112 --non-interactive`): DB-Migration erfolgreich,
+    bestehendes Reh-Ereignis (57 %, *Capreolus capreolus*) und Einstellungen
+    erhalten, `paho-mqtt 2.2.0` im venv, ONNX-Modell `ready` nach wenigen
+    Sekunden.
+  - **Bewegungszonen + Tag/Nacht live:** PATCH mit Zonen/`night_sensitivity`
+    wird gespeichert; im UI-Editor Rechteck auf dem Livebild aufgezogen und
+    gespeichert ✅; Nachtstatus (`night: false` tagsüber) im Kamerastatus ✅.
+  - **Ereignisaufnahme live:** Beim kurzzeitigen Aktivieren der Kamera
+    entstand ein echtes Ereignis mit **3 Burst-Frames** (Basis + `-f2` + `-f3`),
+    H.264-**Clip (9 s, ~0,9 MB, inkl. Pre-Roll)** und ONNX-Klassifikation
+    „Leer“ (97,9 %). Blank-Filter hat die Benachrichtigung korrekt
+    unterdrückt; Test-Event danach gelöscht.
+  - **Benachrichtigungen live:** lokaler Capture-Server im CT empfing
+    ntfy-POST (`Bearer tk_livetest`, Topic, Titel, Nachricht) und
+    Webhook-POST mit `X-Wildwacht-Secret` ✅; temporärer Mosquitto-Broker im CT
+    empfing Event, State, Availability und **6 HA-Discovery-Sensoren** unter
+    `homeassistant/sensor/wildwacht/…/config` ✅. Der `NotificationWorker` hat
+    ein eingespieltes Ereignis real zugestellt (`notify_info: ntfy:ok;
+    webhook:ok; mqtt:ok`), Filter (Kategorie, Mindestkonfidenz, Art) haben
+    Ereignisse korrekt ohne Versand übersprungen ✅. Test-Broker/Capture-Server
+    danach entfernt, Einstellungen zurückgesetzt.
+  - **Art-Korrektur + Steckbrief live:** manuelle Korrektur auf „Luchs“ setzte
+    `manual_override=true`, `reviewed=true`; `/api/species/options` lieferte 29
+    Arten; `/api/species/detail` lieferte Steckbrief + Galerie; UI-Korrektur
+    und Steckbrief-Modal funktionierten ✅.
+  - **PWA live:** `/manifest.webmanifest`, `/sw.js`, `/favicon.ico`,
+    `/favicon.svg` und `/icons/icon-192.png` liefern HTTP 200 mit korrektem
+    Content-Type ✅.
+  - **HTTP Basic live:** Update mit `--auth-user admin --auth-password …`:
+    `/health` 200 ohne Login, `/api/overview` + `/` 401 mit
+    `WWW-Authenticate: Basic realm="WildWacht"` ohne Login, 200 mit
+    Zugangsdaten, 401 bei falschem Passwort; UI zeigte „Passwortschutz aktiv“
+    ✅; `--status` meldete „HTTP Basic aktiv (Benutzer: admin)“ ✅. Danach mit
+    `--no-auth` zurückgesetzt (`auth_enabled: false`, API wieder offen) ✅.
+  - **Reboot-Test:** `pct reboot 112` → `/health` nach 6 s, onboot weiter 1,
+    KI `ready` aus Cache, Ereignis 2, Einstellungen und Kamera-Zustand
+    erhalten ✅.
   - Hinweis: Der Test wird mit einer echten B1P-Kamera durchgeführt; das
-    Reh-Testbild wurde für die KI-Verifikation als Ereignis eingespielt, da
-    die Kamera nachts auf den Himmel zeigt. Die Testkamera ist nach dem Test
-    deaktiviert (Nachtrauschen erzeugt sonst viele „Leer“-Ereignisse).
+    Reh-Testbild wurde für die KI-Verifikation als Ereignis eingespielt. Die
+    Testkamera ist nach dem Test deaktiviert (Nachtrauschen erzeugt sonst viele
+    „Leer“-Ereignisse); mit Zonen + Nachtprofil lässt sich das künftig
+    eindämmen.
 
 ## Lizenz
 
