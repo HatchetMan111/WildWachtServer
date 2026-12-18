@@ -10,8 +10,9 @@ Zusätzlich zu Bewegungserkennung, Clips und KI bringt WildWacht mit:
 Best-Frame-Auswahl**, **Clip-Pre-Roll**, automatisches Löschen von
 „Leer“-Ereignissen und **Speicherkontingent**, **Benachrichtigungen per ntfy,
 Webhook und MQTT/Home-Assistant-Discovery**, **manuelle Art-Korrektur** mit
-**Arten-Steckbrief/Galerie**, **PWA-Installation** (Manifest, Icons,
-Service-Worker) sowie optionalen **HTTP-Basic-Schutz**.
+**Arten-Steckbrief/Galerie**, **Bewegungs-Bounding-Box** pro Ereignis,
+**Benachrichtigungsstatus mit manuellem Erneut-Senden**, **PWA-Installation**
+(Manifest, Icons, Service-Worker) sowie optionalen **HTTP-Basic-Schutz**.
 
 **KI-Grundlage:** [SpeciesNet](https://github.com/google/cameratrapai) v4.0.3b
 (Whole-Image-Artenklassifikator, Apache-2.0, 65 Mio. Kamerafallen-Bilder,
@@ -167,9 +168,12 @@ Dateien im Container:
 - **Ereignisse:** Filter nach Kamera, Kategorie, Art, Zeitraum, „nur ungeprüft"
   und Suche; Galerie mit Snapshot/Clip und Hinweis auf Burst-Bilder;
   Detailansicht mit **Burst-Filmstreifen** (alle Frames + Clip durchschaltbar),
-  KI-Kandidaten, Konfidenz, **Art manuell korrigieren** (häufige Arten als
-  Auswahl oder Freitext, Kategorie, englischer/wissenschaftlicher Name),
-  **Bestätigen**, **Fehlalarm**, **Löschen**; CSV-Export.
+  **Bewegungsrahmen** (Bounding-Box der auslösenden Bewegung, ein-/ausblendbar),
+  KI-Kandidaten, Konfidenz, **Benachrichtigungsstatus** (gesendet/gefiltert/
+  Fehler) mit **„Erneut benachrichtigen“**, **Art manuell korrigieren**
+  (häufige Arten als Auswahl oder Freitext, Kategorie, englischer/
+  wissenschaftlicher Name), **Bestätigen**, **Fehlalarm**, **Löschen**;
+  CSV-Export.
 - **Arten:** erkannte Arten mit Häufigkeit, Kategorie, erstem/letztem Besuch;
   Filter Tiere/Menschen/Fahrzeuge; Klick öffnet **Steckbrief mit Galerie**
   (Häufigkeit, Ø-Konfidenz, Erst-/Letztbeobachtung, bester Snapshot, alle
@@ -218,6 +222,17 @@ Dateien im Container:
     Ereignis, Konfidenz, Ereignisse heute/gesamt, Kameras online).
   - `/api/notify/test` schickt eine Testnachricht mit den übergebenen
     Einstellungen (überschreibt die gespeicherten nur für den Test).
+  - **Status & Erneut senden:** Nach dem Versand speichert `notify_info` das
+    Ergebnis (`ntfy:ok; webhook:ok; mqtt:ok`), bei Filter-Ausschluss
+    `gefiltert`, ohne aktive Kanäle `kein Kanal konfiguriert`, bei Fehlern
+    `FEHLER:…`. Die Ereignis-Detailansicht zeigt dies an und bietet
+    **„Erneut benachrichtigen“** (`POST /api/events/{id}/notify`), das das
+    Ereignis unabhängig von den Filtern über alle aktivierten Kanäle sendet.
+- **Bewegungs-Bounding-Box:** Bei jedem ausgelösten Ereignis wird die
+  Bounding-Box der geänderten Pixel (innerhalb der Zonen) auf 160×120
+  berechnet, normiert als `motion_bbox {x,y,w,h}` gespeichert und in der
+  Ereignis-Detailansicht als gelber Rahmen über dem Snapshot angezeigt
+  (abschaltbar).
 - **Art-Korrektur:** `PATCH /api/events/{id}` mit `species_de`/`species_en`/
   `scientific_name`/`category` setzt automatisch `manual_override`; die UI
   bietet 29 häufige Arten (Reh, Rothirsch, Damhirsch, Wildschwein, Feldhase,
@@ -244,7 +259,8 @@ Dateien im Container:
   `false_positive`, `q`, `since`, `until`, `limit`, `offset`),
   `GET/PATCH/DELETE /api/events/{id}`, `GET /api/events/export.csv`,
   `GET /api/events/{id}/snapshot.jpg`, `GET /api/events/{id}/clip.mp4`,
-  `GET /api/events/{id}/frame/{index}.jpg`
+  `GET /api/events/{id}/frame/{index}.jpg`,
+  `POST /api/events/{id}/notify` (erneut benachrichtigen, ignoriert Filter)
 - `GET/PUT /api/settings`, `POST /api/ai/retry`
 - `GET /api/notify/status`, `POST /api/notify/test`
 - PWA/Assets: `GET /manifest.webmanifest`, `GET /sw.js`, `GET /icons/{file}`,
@@ -349,9 +365,10 @@ cd web && npm ci && npm run build
 
 Teststatus (18.12.2026):
 
-- **pytest:** 84/84 grün (Bewegung inkl. Zonen + Tag/Nacht-Heuristik,
-  Burst/Best-Frame, Clip-Pre-Roll, Leer-Autolöschung, Speicherkontingent,
-  Benachrichtigungen inkl. ntfy/Webhook/MQTT/HA-Discovery, Filter, CONNACK-Wait,
+- **pytest:** 86/86 grün (Bewegung inkl. Zonen + Tag/Nacht-Heuristik +
+  Bounding-Box, Burst/Best-Frame, Clip-Pre-Roll, Leer-Autolöschung,
+  Speicherkontingent, Benachrichtigungen inkl. ntfy/Webhook/MQTT/HA-Discovery,
+  Filter + „gefiltert“-Status, CONNACK-Wait, manuelles Erneut-Senden,
   Art-Korrektur/Steckbrief, PWA/Static, Auth-Middleware, KI-Worker inkl.
   Stop/Join-Regression, ONNX-Backend/Geofencing, Retention, Kamera-Trigger,
   API-CRUD/Filter/CSV, Settings)
@@ -411,6 +428,15 @@ Teststatus (18.12.2026):
   - **Reboot-Test:** `pct reboot 112` → `/health` nach 6 s, onboot weiter 1,
     KI `ready` aus Cache, Ereignis 2, Einstellungen und Kamera-Zustand
     erhalten ✅.
+  - **v1.2 (Bounding-Box + Benachrichtigungsstatus) live:** Update auf 1.2.0
+    (DB-Migration `motion_bbox`), Test-Ereignis mit Bounding-Box eingespielt:
+    Filter `person` bei Tier-Ereignis → Worker markiert `notify_info:
+    "gefiltert"` ohne Versand; UI zeigt „gefiltert – nicht gesendet“,
+    gelben Bewegungsrahmen (ein-/ausblendbar) und sendet per **„Erneut
+    benachrichtigen“** trotz Filter an den lokalen Webhook (`notify_info:
+    "webhook:ok"`, Header `X-Wildwacht-Secret`, 0 Konsolenfehler) ✅;
+    Test-Event + Capture-Server entfernt, Einstellungen zurückgesetzt;
+    erneuter Reboot-Test ✅.
   - Hinweis: Der Test wird mit einer echten B1P-Kamera durchgeführt; das
     Reh-Testbild wurde für die KI-Verifikation als Ereignis eingespielt. Die
     Testkamera ist nach dem Test deaktiviert (Nachtrauschen erzeugt sonst viele
