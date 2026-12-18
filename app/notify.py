@@ -531,6 +531,7 @@ class NotificationService:
         self.last_run_at = 0.0
         self._last_state_publish = 0.0
         self._last_discovery_publish = 0.0
+        self._send_lock = threading.Lock()
 
     def status(self, settings: dict[str, Any] | None = None) -> dict:
         settings = settings or self.db.get_settings()
@@ -577,47 +578,96 @@ class NotificationService:
             self.mqtt.publish_discovery(settings)
             self._last_discovery_publish = now
 
-    def process_pending(self) -> int:
-        settings = self.db.get_settings()
-        mqtt_ok = self._ensure_mqtt(settings)
-        events = self.db.unnotified_events(limit=50)
-        processed = 0
+    def _deliver(
+        self, settings: dict[str, Any], event: dict, mqtt_ok: bool
+    ) -> tuple[list[str], bool]:
+        """Sendet ein Ereignis über alle aktiven Kanäle (ohne Filterprüfung)."""
+        info_parts: list[str] = []
         had_errors = False
-        for event in events:
-            info_parts: list[str] = []
-            match = should_notify(event, settings)
-            if match:
-                if settings.get("notify_enabled"):
-                    if settings.get("notify_ntfy_topic"):
-                        try:
-                            info_parts.append(
-                                send_ntfy(settings, event, opener=self._opener)
-                            )
-                        except Exception as exc:  # noqa: BLE001
-                            had_errors = True
-                            info_parts.append(f"FEHLER:ntfy:{exc}")
-                    if settings.get("notify_webhook_url"):
-                        try:
-                            info_parts.append(
-                                send_webhook(settings, event, opener=self._opener)
-                            )
-                        except Exception as exc:  # noqa: BLE001
-                            had_errors = True
-                            info_parts.append(f"FEHLER:webhook:{exc}")
-                if settings.get("notify_mqtt_enabled") and settings.get("notify_mqtt_host"):
-                    if mqtt_ok and self.mqtt.publish_event(settings, event):
-                        info_parts.append("mqtt:ok")
-                    else:
-                        had_errors = True
-                        info_parts.append("FEHLER:mqtt:nicht verbunden")
-            self.db.mark_event_notified(int(event["id"]), "; ".join(info_parts))
-            processed += 1
-        self._publish_state_if_due(settings, force=processed > 0)
-        self.last_error = (
-            "Mindestens eine Benachrichtigung ist fehlgeschlagen" if had_errors else ""
+        if settings.get("notify_enabled"):
+            if settings.get("notify_ntfy_topic"):
+                try:
+                    info_parts.append(
+                        send_ntfy(settings, event, opener=self._opener)
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    had_errors = True
+                    info_parts.append(f"FEHLER:ntfy:{exc}")
+            if settings.get("notify_webhook_url"):
+                try:
+                    info_parts.append(
+                        send_webhook(settings, event, opener=self._opener)
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    had_errors = True
+                    info_parts.append(f"FEHLER:webhook:{exc}")
+        if settings.get("notify_mqtt_enabled") and settings.get("notify_mqtt_host"):
+            if mqtt_ok and self.mqtt.publish_event(settings, event):
+                info_parts.append("mqtt:ok")
+            else:
+                had_errors = True
+                info_parts.append("FEHLER:mqtt:nicht verbunden")
+        return info_parts, had_errors
+
+    def process_pending(self) -> int:
+        with self._send_lock:
+            settings = self.db.get_settings()
+            mqtt_ok = self._ensure_mqtt(settings)
+            events = self.db.unnotified_events(limit=50)
+            processed = 0
+            had_errors = False
+            for event in events:
+                info_parts: list[str] = []
+                match = should_notify(event, settings)
+                if match:
+                    info_parts, errors = self._deliver(settings, event, mqtt_ok)
+                    had_errors = had_errors or errors
+                    if settings.get("notify_enabled") and not info_parts:
+                        info_parts = ["kein Kanal konfiguriert"]
+                elif settings.get("notify_enabled"):
+                    info_parts = ["gefiltert"]
+                self.db.mark_event_notified(int(event["id"]), "; ".join(info_parts))
+                processed += 1
+            self._publish_state_if_due(settings, force=processed > 0)
+            self.last_error = (
+                "Mindestens eine Benachrichtigung ist fehlgeschlagen" if had_errors else ""
+            )
+            self.last_run_at = time.time()
+            return processed
+
+    def notify_event(self, event_id: int) -> dict:
+        """Sendet ein bestehendes Ereignis manuell erneut (ignoriert Filter)."""
+        event = self.db.get_event(event_id)
+        if event is None:
+            raise NotificationError("Ereignis nicht gefunden")
+        if event.get("ai_status") in {"pending", "capturing"}:
+            raise NotificationError("Ereignis wird noch analysiert")
+        settings = self.db.get_settings()
+        has_http = bool(
+            settings.get("notify_enabled")
+            and (
+                str(settings.get("notify_ntfy_topic") or "").strip()
+                or str(settings.get("notify_webhook_url") or "").strip()
+            )
         )
-        self.last_run_at = time.time()
-        return processed
+        has_mqtt = bool(
+            settings.get("notify_mqtt_enabled")
+            and str(settings.get("notify_mqtt_host") or "").strip()
+        )
+        if not (has_http or has_mqtt):
+            raise NotificationError(
+                "Keine Benachrichtigungskanäle aktiv (ntfy/Webhook/MQTT konfigurieren und aktivieren)."
+            )
+        with self._send_lock:
+            mqtt_ok = self._ensure_mqtt(settings)
+            info_parts, had_errors = self._deliver(settings, event, mqtt_ok)
+            self.db.mark_event_notified(event_id, "; ".join(info_parts))
+            self._publish_state_if_due(settings, force=True)
+            self.last_error = (
+                "Mindestens eine Benachrichtigung ist fehlgeschlagen" if had_errors else ""
+            )
+            self.last_run_at = time.time()
+            return {"results": info_parts, "ok": bool(info_parts) and not had_errors}
 
     def test_channels(self, settings: dict[str, Any] | None = None) -> list[dict]:
         settings = settings or self.db.get_settings()

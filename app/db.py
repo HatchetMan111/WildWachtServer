@@ -66,6 +66,7 @@ CREATE TABLE IF NOT EXISTS events (
     clip TEXT NOT NULL DEFAULT '',
     frames TEXT NOT NULL DEFAULT '[]',
     motion_score REAL NOT NULL DEFAULT 0,
+    motion_bbox TEXT NOT NULL DEFAULT '',
     category TEXT NOT NULL DEFAULT 'unknown',
     species_en TEXT NOT NULL DEFAULT '',
     species_de TEXT NOT NULL DEFAULT '',
@@ -159,6 +160,11 @@ def _event_row(row: sqlite3.Row | None) -> dict | None:
         data[key] = parsed if isinstance(parsed, list) else []
     if not data.get("frames") and data.get("snapshot"):
         data["frames"] = [data["snapshot"]]
+    try:
+        bbox = json.loads(data.get("motion_bbox") or "{}")
+    except (TypeError, ValueError):
+        bbox = None
+    data["motion_bbox"] = bbox if isinstance(bbox, dict) and bbox else None
     return data
 
 
@@ -224,6 +230,7 @@ class Database:
             },
             "events": {
                 "frames": "TEXT NOT NULL DEFAULT '[]'",
+                "motion_bbox": "TEXT NOT NULL DEFAULT ''",
                 "manual_override": "INTEGER NOT NULL DEFAULT 0",
                 "notified": "INTEGER NOT NULL DEFAULT 1",
                 "notify_info": "TEXT NOT NULL DEFAULT ''",
@@ -442,6 +449,7 @@ class Database:
         alternatives: list | None = None,
         ai_error: str = "",
         frames: list | None = None,
+        motion_bbox: dict | None = None,
         notified: bool = False,
     ) -> dict:
         ts = now_iso()
@@ -450,10 +458,10 @@ class Database:
             cur = conn.execute(
                 "INSERT INTO events "
                 "(camera_id, camera_name, started_at, snapshot, frames, motion_score, "
-                " category, species_en, species_de, scientific_name, confidence, "
+                " motion_bbox, category, species_en, species_de, scientific_name, confidence, "
                 " alternatives, ai_status, ai_error, reviewed, false_positive, "
                 " manual_override, notified, created_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, ?, ?)",
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, ?, ?)",
                 (
                     int(camera_id),
                     camera_name,
@@ -461,6 +469,7 @@ class Database:
                     snapshot,
                     json.dumps(frame_list, ensure_ascii=False),
                     float(motion_score),
+                    json.dumps(motion_bbox, ensure_ascii=False) if motion_bbox else "",
                     category,
                     species_en,
                     species_de,

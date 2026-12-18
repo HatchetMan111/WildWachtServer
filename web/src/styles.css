@@ -2074,6 +2074,50 @@ code {
   gap: 6px;
 }
 
+.detail-image-wrap {
+  position: relative;
+  display: block;
+  line-height: 0;
+}
+
+.detail-image-wrap img {
+  display: block;
+  height: auto;
+  max-height: none;
+}
+
+.motion-bbox {
+  position: absolute;
+  border: 2px solid #ffd234;
+  border-radius: 4px;
+  box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.55), inset 0 0 0 1px rgba(0, 0, 0, 0.35);
+  pointer-events: none;
+}
+
+.motion-bbox span {
+  position: absolute;
+  left: 0;
+  top: 0;
+  transform: translateY(-100%);
+  background: #ffd234;
+  color: #1b1b1b;
+  font-size: 0.68rem;
+  font-weight: 700;
+  line-height: 1.4;
+  padding: 1px 6px;
+  border-radius: 4px 4px 4px 0;
+  white-space: nowrap;
+}
+
+.bbox-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 0.82rem;
+  color: var(--muted, #9aa4b2);
+  cursor: pointer;
+}
+
 @media (max-width: 900px) {
   .zone-editor-grid,
   .species-detail-grid,

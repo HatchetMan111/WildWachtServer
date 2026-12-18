@@ -14,7 +14,7 @@ from pathlib import Path
 
 from .config import Settings
 from .db import Database, now_iso
-from .motion import is_night_frame, motion_score
+from .motion import is_night_frame, motion_bbox, motion_score
 
 log = logging.getLogger("wildwacht.camera")
 
@@ -286,7 +286,8 @@ class CameraWorker(threading.Thread):
                     and self._clip is None
                     and self._burst is None
                 ):
-                    self._trigger_event(preview, score, now)
+                    bbox = motion_bbox(self._prev_small, gray, zones=zones)
+                    self._trigger_event(preview, score, now, bbox=bbox)
                     self._next_event_allowed = now + max(1, cooldown)
             self._prev_small = gray
 
@@ -298,7 +299,13 @@ class CameraWorker(threading.Thread):
         if self._clip is not None:
             self._write_clip_frame(preview, now)
 
-    def _trigger_event(self, preview, score: float, now: float) -> None:
+    def _trigger_event(
+        self,
+        preview,
+        score: float,
+        now: float,
+        bbox: dict[str, float] | None = None,
+    ) -> None:
         settings = self.manager.settings
         started = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
@@ -330,6 +337,7 @@ class CameraWorker(threading.Thread):
             started_at=started,
             snapshot=snap_rel,
             motion_score=float(score),
+            motion_bbox=bbox,
             ai_status=ai_status,
             frames=[snap_rel] if snap_rel else [],
         )

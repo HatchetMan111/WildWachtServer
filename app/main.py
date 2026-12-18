@@ -27,7 +27,7 @@ from .ai import AIWorker, AIService, RetentionWorker
 from .camera import CameraManager, test_rtsp
 from .config import APP_NAME, APP_VERSION, Settings, load_settings
 from .db import Database, NOTIFY_CATEGORIES_ALLOWED, now_iso
-from .notify import NotificationService, NotificationWorker
+from .notify import NotificationError, NotificationService, NotificationWorker
 from .species import CATEGORY_LABELS, SPECIES_OPTIONS
 from .storage import media_file, unlink_event_files
 
@@ -631,6 +631,21 @@ def create_app(
             raise HTTPException(status_code=404, detail="Ereignis nicht gefunden")
         unlink_event_files(settings.media_dir, event)
         return {"ok": True}
+
+    @app.post("/api/events/{event_id}/notify")
+    def notify_event(event_id: int) -> dict:
+        if not db.get_event(event_id):
+            raise HTTPException(status_code=404, detail="Ereignis nicht gefunden")
+        try:
+            result = notifier.notify_event(event_id)
+        except NotificationError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        updated = db.get_event(event_id)
+        return {
+            "ok": bool(result.get("ok")),
+            "results": result.get("results", []),
+            "event": serialize_event(updated) if updated else None,
+        }
 
     @app.get("/api/events/{event_id}/snapshot.jpg")
     def event_snapshot(event_id: int) -> FileResponse:

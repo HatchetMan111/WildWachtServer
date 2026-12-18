@@ -32,10 +32,30 @@ function buildParams(filters, offset, limit) {
   };
 }
 
+function notifyStatusText(event) {
+  if (!event.notified) return "ausstehend";
+  const parts = String(event.notify_info || "")
+    .split(";")
+    .map((part) => part.trim())
+    .filter(Boolean);
+  if (!parts.length) return "keine Kanäle aktiv";
+  return parts
+    .map((part) => {
+      if (part === "gefiltert") return "gefiltert – nicht gesendet";
+      if (part === "kein Kanal konfiguriert") return "kein Kanal konfiguriert";
+      if (part.endsWith(":ok")) return `${part.slice(0, -3)} ✓`;
+      return part;
+    })
+    .join(" · ");
+}
+
 function EventDetail({ event, onClose, onChanged, onDeleted }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [frameIndex, setFrameIndex] = useState(event.clip_url ? -1 : 0);
+  const [showBbox, setShowBbox] = useState(true);
+  const [notifyBusy, setNotifyBusy] = useState(false);
+  const [notifyMessage, setNotifyMessage] = useState("");
   const [showCorrect, setShowCorrect] = useState(false);
   const [options, setOptions] = useState([]);
   const [optionsError, setOptionsError] = useState("");
@@ -49,6 +69,8 @@ function EventDetail({ event, onClose, onChanged, onDeleted }) {
   useEffect(() => {
     setFrameIndex(event.clip_url ? -1 : 0);
     setShowCorrect(false);
+    setShowBbox(true);
+    setNotifyMessage("");
     setCorrection({
       category: event.category || "animal",
       species_de: event.species_de || "",
@@ -126,6 +148,26 @@ function EventDetail({ event, onClose, onChanged, onDeleted }) {
     }
   }
 
+  async function resendNotify() {
+    setNotifyBusy(true);
+    setError("");
+    setNotifyMessage("");
+    try {
+      const data = await api(`/api/events/${event.id}/notify`, { method: "POST" });
+      if (data.event) onChanged(data.event);
+      const parts = data.results || [];
+      setNotifyMessage(
+        data.ok
+          ? `Benachrichtigung gesendet: ${parts.join(", ")}`
+          : `Benachrichtigung mit Fehlern: ${parts.join(", ")}`
+      );
+    } catch (err) {
+      setError(err.message || "Benachrichtigung fehlgeschlagen");
+    } finally {
+      setNotifyBusy(false);
+    }
+  }
+
   const otherAlternatives = (event.alternatives || []).filter(
     (alt) =>
       alt &&
@@ -160,7 +202,23 @@ function EventDetail({ event, onClose, onChanged, onDeleted }) {
               <source src={event.clip_url} type="video/mp4" />
             </video>
           ) : currentImageUrl ? (
-            <img src={currentImageUrl} alt={event.species_de || "Ereignis"} />
+            <div className="detail-image-wrap">
+              <img src={currentImageUrl} alt={event.species_de || "Ereignis"} />
+              {event.motion_bbox && showBbox ? (
+                <div
+                  className="motion-bbox"
+                  title="Erkannter Bewegungsbereich"
+                  style={{
+                    left: `${event.motion_bbox.x * 100}%`,
+                    top: `${event.motion_bbox.y * 100}%`,
+                    width: `${event.motion_bbox.w * 100}%`,
+                    height: `${event.motion_bbox.h * 100}%`,
+                  }}
+                >
+                  <span>Bewegung</span>
+                </div>
+              ) : null}
+            </div>
           ) : (
             <div className="thumb-placeholder big">🦌</div>
           )}
@@ -199,6 +257,16 @@ function EventDetail({ event, onClose, onChanged, onDeleted }) {
               <a href={event.clip_url} target="_blank" rel="noreferrer" className="btn ghost small">
                 Clip herunterladen
               </a>
+            ) : null}
+            {event.motion_bbox && !showVideo ? (
+              <label className="bbox-toggle">
+                <input
+                  type="checkbox"
+                  checked={showBbox}
+                  onChange={(e) => setShowBbox(e.target.checked)}
+                />
+                Bewegungsrahmen
+              </label>
             ) : null}
           </div>
         </div>
@@ -244,7 +312,13 @@ function EventDetail({ event, onClose, onChanged, onDeleted }) {
             <dd>{frames.length > 1 ? `${frames.length} Burst-Bilder` : "1 Bild"}</dd>
             <dt>Clip</dt>
             <dd>{event.clip_url ? "vorhanden" : "keiner"}</dd>
+            <dt>Benachrichtigung</dt>
+            <dd>{notifyStatusText(event)}</dd>
           </dl>
+
+          {notifyMessage ? (
+            <div className="banner banner-info small-banner">{notifyMessage}</div>
+          ) : null}
 
           {otherAlternatives.length > 0 ? (
             <div className="alternatives">
@@ -379,6 +453,14 @@ function EventDetail({ event, onClose, onChanged, onDeleted }) {
                 </button>
               </>
             )}
+            <button
+              className="btn ghost"
+              disabled={busy || notifyBusy}
+              onClick={resendNotify}
+              title="Sendet dieses Ereignis über die aktivierten Kanäle (ignoriert Filter)"
+            >
+              {notifyBusy ? "Sende …" : "📣 Erneut benachrichtigen"}
+            </button>
             <button className="btn danger" disabled={busy} onClick={remove}>
               🗑 Löschen
             </button>

@@ -16,7 +16,7 @@ from app.camera import CameraWorker
 from app.config import Settings
 from app.db import Database
 from app.main import create_app
-from app.motion import is_night_frame, motion_score
+from app.motion import is_night_frame, motion_bbox, motion_score
 from app.notify import (
     MqttPublisher,
     NotificationService,
@@ -105,6 +105,23 @@ def test_motion_zones_only_count_changed_pixels_inside_zone():
     assert motion_score(prev, cur) == pytest.approx(0.5)
 
 
+def test_motion_bbox_returns_normalized_area_and_respects_zones():
+    prev = np.zeros((120, 160), dtype=np.uint8)
+    cur = prev.copy()
+    cur[30:60, 10:70] = 255
+    bbox = motion_bbox(prev, cur)
+    assert bbox is not None
+    assert bbox["x"] == pytest.approx(10 / 160, abs=1e-3)
+    assert bbox["y"] == pytest.approx(30 / 120, abs=1e-3)
+    assert bbox["w"] == pytest.approx(60 / 160, abs=1e-3)
+    assert bbox["h"] == pytest.approx(30 / 120, abs=1e-3)
+    # Zone rechts: Änderung links liegt außerhalb -> keine Bounding-Box
+    zone_right = [{"x": 0.5, "y": 0.0, "w": 0.5, "h": 1.0}]
+    assert motion_bbox(prev, cur, zones=zone_right) is None
+    # Keine Änderung -> None
+    assert motion_bbox(prev, prev.copy()) is None
+
+
 def test_is_night_frame_detects_dark_and_infrared_images():
     colorful = np.full((120, 160, 3), (40, 120, 200), dtype=np.uint8)  # BGR, farbig
     assert is_night_frame(colorful) is False
@@ -136,6 +153,10 @@ def test_camera_respects_motion_zones(tmp_path):
     items, total = db.list_events()
     assert total == 1
     assert items[0]["motion_score"] > 0.002
+    bbox = items[0]["motion_bbox"]
+    assert bbox is not None
+    assert bbox["x"] >= 0.6  # Bounding-Box bleibt innerhalb der Zone
+    assert bbox["w"] > 0 and bbox["h"] > 0
 
 
 def test_camera_uses_night_profile_for_sensitivity(tmp_path):
@@ -536,7 +557,9 @@ def test_notification_service_marks_filtered_events_without_sending(tmp_path):
     service = NotificationService(db, mqtt_publisher=MqttPublisher(client_factory=_FakePaho), opener=opener)
     assert service.process_pending() == 1
     assert opener.requests == []
-    assert db.get_event(event["id"])["notified"] is True
+    stored = db.get_event(event["id"])
+    assert stored["notified"] is True
+    assert stored["notify_info"] == "gefiltert"
 
 
 def test_mqtt_home_assistant_discovery_and_event_publish(tmp_path):
@@ -757,6 +780,55 @@ def test_notify_test_endpoint_uses_override_settings(client, monkeypatch):
     assert channels["ntfy"]["ok"] is True
     assert channels["webhook"]["ok"] is True
     assert len(opener.requests) == 2
+
+
+def test_manual_notify_endpoint_bypasses_filter_and_reports_status(client, settings):
+    db = client.app.state.db
+    rel = "events/1/m.jpg"
+    _make_jpeg(settings.media_dir / rel)
+    event = db.create_event(
+        camera_id=1,
+        camera_name="Garten",
+        started_at="2026-12-18T10:00:00Z",
+        snapshot=rel,
+        motion_score=0.02,
+        motion_bbox={"x": 0.1, "y": 0.2, "w": 0.3, "h": 0.4},
+        ai_status="analyzed",
+        category="person",
+        species_de="Mensch",
+        species_en="human",
+        confidence=0.95,
+    )
+    assert event["motion_bbox"] == {"x": 0.1, "y": 0.2, "w": 0.3, "h": 0.4}
+    client.put(
+        "/api/settings",
+        json={
+            "notify_enabled": True,
+            "notify_webhook_url": "https://hook.example/x",
+            "notify_categories": "animal",
+        },
+    )
+    opener = _FakeOpener()
+    client.app.state.notifier._opener = opener
+    assert client.app.state.notifier.process_pending() == 1
+    assert opener.requests == []
+    filtered = client.get(f"/api/events/{event['id']}").json()
+    assert filtered["notified"] is True
+    assert filtered["notify_info"] == "gefiltert"
+    assert filtered["motion_bbox"] == {"x": 0.1, "y": 0.2, "w": 0.3, "h": 0.4}
+
+    response = client.post(f"/api/events/{event['id']}/notify")
+    assert response.status_code == 200, response.text
+    data = response.json()
+    assert data["ok"] is True
+    assert data["results"] == ["webhook:ok"]
+    assert data["event"]["notify_info"] == "webhook:ok"
+    assert len(opener.requests) == 1
+
+    client.put("/api/settings", json={"notify_enabled": False})
+    response = client.post(f"/api/events/{event['id']}/notify")
+    assert response.status_code == 400
+    assert client.post("/api/events/99999/notify").status_code == 404
 
 
 def test_optional_basic_auth(settings):

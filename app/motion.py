@@ -72,6 +72,42 @@ def motion_score(
     return float(np.count_nonzero(changed) / diff.size)
 
 
+def motion_bbox(
+    previous: np.ndarray,
+    current: np.ndarray,
+    pixel_delta: float = DEFAULT_PIXEL_DELTA,
+    zones: list[dict[str, Any]] | None = None,
+) -> dict[str, float] | None:
+    """Normierte Bounding-Box der geänderten Pixel (x, y, w, h in 0–1).
+
+    Berücksichtigt wie die Bewegungsstärke nur die Zonen (falls gesetzt).
+    Liefert None, wenn keine Änderung erkannt wurde.
+    """
+    if previous is None or current is None:
+        return None
+    a = np.asarray(previous)
+    b = np.asarray(current)
+    if a.shape != b.shape or a.ndim != 2 or a.size == 0:
+        return None
+    diff = np.abs(a.astype(np.int16) - b.astype(np.int16))
+    changed = diff > pixel_delta
+    mask = zone_mask(zones, a.shape[0], a.shape[1])
+    if mask is not None:
+        changed = changed & mask
+    ys, xs = np.nonzero(changed)
+    if xs.size == 0:
+        return None
+    height, width = a.shape[0], a.shape[1]
+    x0, x1 = int(xs.min()), int(xs.max())
+    y0, y1 = int(ys.min()), int(ys.max())
+    return {
+        "x": round(x0 / width, 4),
+        "y": round(y0 / height, 4),
+        "w": round((x1 - x0 + 1) / width, 4),
+        "h": round((y1 - y0 + 1) / height, 4),
+    }
+
+
 def is_motion(
     previous: np.ndarray,
     current: np.ndarray,
